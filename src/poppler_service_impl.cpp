@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -25,7 +26,11 @@
 
 #include "document_cache.h"
 #include "poppler_attachments.h"
+#include "poppler_document_facts.h"
+#include "poppler_errors.h"
 #include "poppler_forms.h"
+#include "poppler_load.h"
+#include "poppler_render.h"
 #include "sha256.h"
 #include "utf8.h"
 
@@ -71,7 +76,7 @@ class PopplerGate {
 // Writes one stream message with the gate released for the duration of
 // the write, which blocks for as long as the client takes to read.
 template <typename Message>
-bool WriteUngated(PopplerGate& gate, grpc::ServerWriter<Message>* writer,
+bool WriteUngated(PopplerGate& gate, MessageSink<Message>* writer,
                   const Message& message) {
   gate.Release();
   const bool written = writer->Write(message);
@@ -161,8 +166,52 @@ ResolvedBytes ResolveDocumentBytes(const pdfv1::PdfDocument& document,
   return out;
 }
 
+// The largest ParseStream upload accepted: the document cache's default
+// byte ceiling. Unlike a unary request, a stream is not held to the
+// 520 MiB message limit, which bounds each chunk instead.
+constexpr uint64_t kMaxStreamDocumentBytes = 2ull * 1024 * 1024 * 1024;
+
+// How many of one ParseStream's requests run at once. Each loads its own
+// poppler document over the shared bytes (the arm64 gate still serializes
+// poppler code), so a client rendering a few pages in parallel keeps the
+// parallelism it had with separate Render calls.
+constexpr unsigned kStreamParallelRequests = 3;
+
+// A ParseStream's upload: complete, and checked against the open's sha256
+// by the session already.
+ResolvedBytes StreamBytes(const std::string* bytes) {
+  ResolvedBytes out;
+  out.bytes = bytes;
+  return out;
+}
+
+// The password a request opens its document with, for the readers that
+// open a second, core document over the same bytes.
+std::optional<std::string> DocumentPassword(
+    const pdfv1::PdfDocument& document) {
+  if (!document.has_password()) return std::nullopt;
+  return document.password();
+}
+
+// Loads the document, or says why it does not load. poppler-cpp tells
+// only "not opened" from "opened but locked", so the verdict for a
+// failure comes from poppler's core error code for the same bytes
+// (src/poppler_load.h) and from what its security handler reported
+// (errors holds what poppler said during the load):
+//
+//   damaged file, unreadable catalog       CORRUPT, password or not
+//   encrypted, no usable security handler  UNSUPPORTED_ENCRYPTION, password
+//                                          or not: no password opens it
+//                                          (poppler itself opens some of
+//                                          these as if unencrypted)
+//   encrypted, handler refused             PASSWORD_REQUIRED without a
+//                                          password, PASSWORD_INCORRECT
+//                                          with one
+//   anything else                          ENGINE_ERROR
+//
+// load_detail carries the code and poppler's message.
 void LoadDocument(const std::string& data, const pdfv1::PdfDocument& request,
-                  LoadedDocument* out) {
+                  const PopplerErrorScope& errors, LoadedDocument* out) {
   if (data.rfind("%PDF-", 0) != 0) {
     out->status = pdfv1::LOAD_STATUS_NOT_PDF;
     out->detail = "missing %PDF- header";
@@ -177,29 +226,67 @@ void LoadDocument(const std::string& data, const pdfv1::PdfDocument& request,
   out->doc.reset(poppler::document::load_from_raw_data(data.data(),
                                                        data.size(), owner,
                                                        user));
-  if (out->doc == nullptr) {
-    out->status = request.has_password()
-                      ? pdfv1::LOAD_STATUS_PASSWORD_INCORRECT
-                      : pdfv1::LOAD_STATUS_CORRUPT;
-    out->detail = "poppler could not open the document";
-    return;
-  }
-  if (out->doc->is_locked()) {
-    out->status = request.has_password()
-                      ? pdfv1::LOAD_STATUS_PASSWORD_INCORRECT
-                      : pdfv1::LOAD_STATUS_PASSWORD_REQUIRED;
+  // Every way poppler's SecurityHandler fails to set itself up
+  // (poppler/SecurityHandler.cc at the pinned version): no handler by that
+  // /Filter name, or a Standard handler dictionary it cannot use. A handler
+  // that set itself up and refused the password reports "Incorrect
+  // password" alone.
+  const std::string* no_handler = errors.Find(
+      {"Couldn't find the '", "Missing or invalid 'Filter' entry",
+       "Unsupported version/revision", "Invalid encryption key length",
+       "Weird encryption"});
+  if (out->doc != nullptr && !out->doc->is_locked()) {
+    if (no_handler == nullptr) {
+      out->status = pdfv1::LOAD_STATUS_OK;
+      return;
+    }
+    // poppler opens a document whose Standard security handler it could
+    // not set up as if it were not encrypted, and would hand out the
+    // encrypted strings and streams as they are.
     out->doc.reset();
+    out->status = pdfv1::LOAD_STATUS_UNSUPPORTED_ENCRYPTION;
+    out->detail =
+        "poppler could not set up the document's security handler and "
+        "would read the document undecrypted: " +
+        *no_handler;
     return;
   }
-  out->status = pdfv1::LOAD_STATUS_OK;
-}
-
-// The password a request opens its document with, for the readers that
-// open a second, core document over the same bytes.
-std::optional<std::string> DocumentPassword(
-    const pdfv1::PdfDocument& document) {
-  if (!document.has_password()) return std::nullopt;
-  return document.password();
+  out->doc.reset();
+  const int code = CoreLoadErrorCode(data, DocumentPassword(request));
+  const std::string coded = std::string("poppler error code ") +
+                            std::to_string(code) + ", " +
+                            CoreLoadErrorWords(code);
+  const auto with_message = [&coded](const std::string* message) {
+    return message != nullptr ? coded + ": " + *message : coded;
+  };
+  switch (code) {
+    case kCoreErrorEncrypted: {
+      if (no_handler != nullptr) {
+        out->status = pdfv1::LOAD_STATUS_UNSUPPORTED_ENCRYPTION;
+        out->detail = with_message(no_handler);
+      } else {
+        out->status = request.has_password()
+                          ? pdfv1::LOAD_STATUS_PASSWORD_INCORRECT
+                          : pdfv1::LOAD_STATUS_PASSWORD_REQUIRED;
+        out->detail = coded;
+      }
+      return;
+    }
+    case kCoreErrorBadCatalog:
+    case kCoreErrorDamaged:
+      out->status = pdfv1::LOAD_STATUS_CORRUPT;
+      out->detail = with_message(errors.Find({}));
+      return;
+    case kCoreErrorNone:
+      out->status = pdfv1::LOAD_STATUS_ENGINE_ERROR;
+      out->detail =
+          "poppler-cpp did not open a document poppler's core API opens";
+      return;
+    default:
+      out->status = pdfv1::LOAD_STATUS_ENGINE_ERROR;
+      out->detail = with_message(errors.Find({}));
+      return;
+  }
 }
 
 // A number for an error message: 1200 rather than 1200.000000.
@@ -440,13 +527,20 @@ pdfv1::FontKind MapFontKind(poppler::font_info::type_enum type) {
   }
 }
 
+// The outline from the cpp wrapper, titles only: what is left when the
+// core API cannot open the document (src/poppler_document_facts.h reads
+// the outline with its targets). *cut is set when items nested deeper than
+// kMaxOutlineDepth were left out.
 void FillOutlineItem(const poppler::toc_item* item, pdfv1::OutlineNode* node,
-                     int depth, uint64_t* count) {
+                     int depth, uint64_t* count, bool* cut) {
   node->set_title(ToUtf8(item->title()));
   ++*count;
-  if (depth >= 64) return;
+  if (depth + 1 >= kMaxOutlineDepth) {
+    if (!item->children().empty()) *cut = true;
+    return;
+  }
   for (const poppler::toc_item* child : item->children()) {
-    FillOutlineItem(child, node->add_children(), depth + 1, count);
+    FillOutlineItem(child, node->add_children(), depth + 1, count, cut);
   }
 }
 
@@ -460,9 +554,13 @@ grpc::Status PopplerServiceImpl::Probe(grpc::ServerContext* /*context*/,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, resolved.detail);
   }
   PopplerGate gate;
+  // BackendCapabilities has no place for warnings; what poppler says while
+  // probing goes to the log when this closes.
+  PopplerErrorScope engine_errors;
   LoadedDocument loaded;
   if (resolved.status == pdfv1::LOAD_STATUS_OK) {
-    LoadDocument(*resolved.bytes, request->document(), &loaded);
+    LoadDocument(*resolved.bytes, request->document(), engine_errors,
+                 &loaded);
   } else {
     loaded.status = resolved.status;
     loaded.detail = resolved.detail;
@@ -474,19 +572,37 @@ grpc::Status PopplerServiceImpl::Probe(grpc::ServerContext* /*context*/,
 grpc::Status PopplerServiceImpl::Parse(
     grpc::ServerContext* context, const pdfv1::ParseRequest* request,
     grpc::ServerWriter<pdfv1::ParseResponse>* writer) {
+  ServerWriterSink<pdfv1::ParseResponse> sink(writer);
+  return ParseTo(context, request, nullptr, &sink);
+}
+
+grpc::Status PopplerServiceImpl::ParseTo(
+    grpc::ServerContext* context, const pdfv1::ParseRequest* request,
+    const std::string* stream_bytes,
+    MessageSink<pdfv1::ParseResponse>* writer) {
   if (request->has_pages()) {
     if (grpc::Status range = CheckPageRange(request->pages()); !range.ok()) {
       return range;
     }
   }
-  const ResolvedBytes resolved = ResolveDocumentBytes(request->document(), cache_);
+  const ResolvedBytes resolved =
+      stream_bytes != nullptr ? StreamBytes(stream_bytes)
+                              : ResolveDocumentBytes(request->document(), cache_);
   if (resolved.invalid_argument) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, resolved.detail);
   }
   PopplerGate gate;
+  // What poppler reports through its error callback while this request
+  // runs. Each piece of work below is followed by a Take that moves what
+  // was said during it into the trailer's warnings, on the page and the
+  // family the work was for. Declared before the poppler objects, so it
+  // outlives them.
+  PopplerErrorScope engine_errors;
+  std::vector<pdfv1::ParseWarning> warnings;
   LoadedDocument loaded;
   if (resolved.status == pdfv1::LOAD_STATUS_OK) {
-    LoadDocument(*resolved.bytes, request->document(), &loaded);
+    LoadDocument(*resolved.bytes, request->document(), engine_errors,
+                 &loaded);
   } else {
     loaded.status = resolved.status;
     loaded.detail = resolved.detail;
@@ -500,17 +616,26 @@ grpc::Status PopplerServiceImpl::Parse(
   pdfv1::ParseResponse header_msg;
   auto* header = header_msg.mutable_header();
   FillCapabilities(loaded, header->mutable_capabilities());
+  // What loading the document said (a rebuilt xref table, a damaged page
+  // tree) is about the document as a whole: no page, no family.
+  engine_errors.Take(std::nullopt, std::nullopt, &warnings);
   // Pages the document counts but poppler cannot load (a page tree that
   // holds fewer pages than its /Count): left out of the inventory, and
   // each named by a warning in the trailer.
-  std::vector<int> unloadable_pages;
   for (int i = 0; i < page_count; ++i) {
     pages[static_cast<size_t>(i)].reset(loaded.doc->create_page(i));
     poppler::page* page = pages[static_cast<size_t>(i)].get();
     if (page == nullptr) {
-      unloadable_pages.push_back(i);
-      continue;
+      pdfv1::ParseWarning& warning = warnings.emplace_back();
+      warning.set_page_index(static_cast<uint32_t>(i));
+      warning.set_family(pdfv1::PDF_FAMILY_PAGE_INVENTORY);
+      warning.set_message("poppler could not load page " + std::to_string(i) +
+                          "; it is left out of the inventory and the page "
+                          "chunks");
     }
+    engine_errors.Take(static_cast<uint32_t>(i),
+                       pdfv1::PDF_FAMILY_PAGE_INVENTORY, &warnings);
+    if (page == nullptr) continue;
     auto* info = header->add_pages();
     info->set_page_index(static_cast<uint32_t>(i));
     const bool quarter_turn = IsQuarterTurn(*page);
@@ -542,18 +667,34 @@ grpc::Status PopplerServiceImpl::Parse(
   std::map<pdfv1::PdfFamily, uint64_t> counts;
   counts[pdfv1::PDF_FAMILY_PAGE_INVENTORY] =
       static_cast<uint64_t>(header->pages_size());
-  std::vector<pdfv1::ParseWarning> warnings;
-  for (const int index : unloadable_pages) {
-    pdfv1::ParseWarning& warning = warnings.emplace_back();
-    warning.set_page_index(static_cast<uint32_t>(index));
-    warning.set_family(pdfv1::PDF_FAMILY_PAGE_INVENTORY);
-    warning.set_message("poppler could not load page " +
-                        std::to_string(index) +
-                        "; it is left out of the inventory and the page chunks");
+
+  // What poppler-cpp does not expose (whether the document is tagged, the
+  // info keys that are not text, the encryption dictionary, the outline's
+  // targets) comes from poppler's core API (src/poppler_document_facts.h),
+  // read once for the families that need it.
+  const bool want_meta = WantFamily(*request, pdfv1::PDF_FAMILY_DOC_METADATA);
+  const bool want_encryption =
+      loaded.doc->is_encrypted() &&
+      WantFamily(*request, pdfv1::PDF_FAMILY_ENCRYPTION_INFO);
+  const bool want_outline = WantFamily(*request, pdfv1::PDF_FAMILY_OUTLINE);
+  DocumentFacts facts;
+  if (want_meta || want_encryption || want_outline) {
+    facts = ReadDocumentFacts(*resolved.bytes,
+                              DocumentPassword(request->document()),
+                              want_outline);
+    // The reader opens the bytes a second time, so what the load said is
+    // not said again.
+    engine_errors.TakeAfterReopen(std::nullopt, std::nullopt, &warnings);
   }
+  const auto warn_unreadable = [&](pdfv1::PdfFamily family, const char* lost) {
+    pdfv1::ParseWarning& warning = warnings.emplace_back();
+    warning.set_family(family);
+    warning.set_message(
+        std::string("poppler's core API could not open the document; ") + lost);
+  };
 
   // Document-level families.
-  if (WantFamily(*request, pdfv1::PDF_FAMILY_DOC_METADATA)) {
+  if (want_meta) {
     pdfv1::ParseResponse msg;
     auto* meta = msg.mutable_doc_meta();
     auto set_if = [](const std::string& v, auto setter) {
@@ -585,13 +726,49 @@ grpc::Status PopplerServiceImpl::Parse(
                             std::to_string(minor));
     }
     if (loaded.doc->is_linearized()) meta->set_linearized(true);
+    if (facts.readable) {
+      meta->set_tagged(facts.tagged);
+      if (facts.trapped.has_value()) meta->set_trapped(*facts.trapped);
+      for (const auto& [key, value] : facts.custom_info) {
+        auto* entry = meta->add_custom();
+        entry->set_key(key);
+        entry->set_value(value);
+      }
+      for (const std::string& key : facts.info_not_carried) {
+        pdfv1::ParseWarning& warning = warnings.emplace_back();
+        warning.set_family(pdfv1::PDF_FAMILY_DOC_METADATA);
+        warning.set_message("info key " + key +
+                            " is not carried: its value is not text, a "
+                            "name, a number or a boolean");
+      }
+    } else {
+      warn_unreadable(pdfv1::PDF_FAMILY_DOC_METADATA,
+                      "whether it is tagged, /Trapped and the nonstandard "
+                      "info keys are not reported");
+    }
     ++counts[pdfv1::PDF_FAMILY_DOC_METADATA];
+    engine_errors.Take(std::nullopt, pdfv1::PDF_FAMILY_DOC_METADATA,
+                       &warnings);
     client_ok = WriteUngated(gate, writer, msg);
   }
-  if (client_ok && loaded.doc->is_encrypted() &&
-      WantFamily(*request, pdfv1::PDF_FAMILY_ENCRYPTION_INFO)) {
+  if (client_ok && want_encryption) {
     pdfv1::ParseResponse msg;
     auto* enc = msg.mutable_encryption();
+    if (facts.readable && facts.encryption.has_value()) {
+      const EncryptionFacts& stored = *facts.encryption;
+      if (stored.filter.has_value()) enc->set_filter(*stored.filter);
+      if (stored.revision.has_value()) enc->set_revision(*stored.revision);
+      if (stored.key_length_bits.has_value()) {
+        enc->set_key_length_bits(*stored.key_length_bits);
+      }
+      if (stored.permissions_raw.has_value()) {
+        enc->set_permissions_raw(*stored.permissions_raw);
+      }
+    } else {
+      warn_unreadable(pdfv1::PDF_FAMILY_ENCRYPTION_INFO,
+                      "the handler, its revision, the key length and the raw "
+                      "permissions are not reported");
+    }
     enc->set_can_print(loaded.doc->has_permission(poppler::perm_print));
     enc->set_can_modify(loaded.doc->has_permission(poppler::perm_change));
     enc->set_can_copy(loaded.doc->has_permission(poppler::perm_copy));
@@ -604,17 +781,49 @@ grpc::Status PopplerServiceImpl::Parse(
     enc->set_can_print_high_res(
         loaded.doc->has_permission(poppler::perm_print_high_resolution));
     ++counts[pdfv1::PDF_FAMILY_ENCRYPTION_INFO];
+    engine_errors.Take(std::nullopt, pdfv1::PDF_FAMILY_ENCRYPTION_INFO,
+                       &warnings);
     client_ok = WriteUngated(gate, writer, msg);
   }
-  if (client_ok && WantFamily(*request, pdfv1::PDF_FAMILY_OUTLINE)) {
+  if (client_ok && want_outline && facts.readable) {
+    if (facts.outline_cut) {
+      pdfv1::ParseWarning& warning = warnings.emplace_back();
+      warning.set_family(pdfv1::PDF_FAMILY_OUTLINE);
+      warning.set_message("outline items nested deeper than " +
+                          std::to_string(kMaxOutlineDepth) +
+                          " levels are left out");
+    }
+    if (!facts.outline.empty()) {
+      pdfv1::ParseResponse msg;
+      auto* chunk = msg.mutable_outline();
+      for (pdfv1::OutlineNode& root : facts.outline) {
+        *chunk->add_roots() = std::move(root);
+      }
+      counts[pdfv1::PDF_FAMILY_OUTLINE] += facts.outline_nodes;
+      client_ok = WriteUngated(gate, writer, msg);
+    }
+  } else if (client_ok && want_outline) {
+    // The cpp wrapper still has the titles, without their targets.
+    warn_unreadable(pdfv1::PDF_FAMILY_OUTLINE,
+                    "outline items carry their titles only, no destination "
+                    "or URI");
     std::unique_ptr<poppler::toc> toc(loaded.doc->create_toc());
+    engine_errors.Take(std::nullopt, pdfv1::PDF_FAMILY_OUTLINE, &warnings);
     if (toc != nullptr && toc->root() != nullptr &&
         !toc->root()->children().empty()) {
       pdfv1::ParseResponse msg;
       auto* chunk = msg.mutable_outline();
+      bool cut = false;
       for (const poppler::toc_item* item : toc->root()->children()) {
         FillOutlineItem(item, chunk->add_roots(), 0,
-                        &counts[pdfv1::PDF_FAMILY_OUTLINE]);
+                        &counts[pdfv1::PDF_FAMILY_OUTLINE], &cut);
+      }
+      if (cut) {
+        pdfv1::ParseWarning& warning = warnings.emplace_back();
+        warning.set_family(pdfv1::PDF_FAMILY_OUTLINE);
+        warning.set_message("outline items nested deeper than " +
+                            std::to_string(kMaxOutlineDepth) +
+                            " levels are left out");
       }
       client_ok = WriteUngated(gate, writer, msg);
     }
@@ -628,6 +837,7 @@ grpc::Status PopplerServiceImpl::Parse(
     if (request->options().include_attachment_data()) {
       max_data_bytes = limits_.max_attachment_bytes;
     }
+    int rejected_specs = 0;
     const AttachmentsRead read = ReadAttachments(
         *resolved.bytes, DocumentPassword(request->document()), max_data_bytes,
         [&](pdfv1::AttachmentMeta&& meta, AttachmentData data) {
@@ -673,7 +883,19 @@ grpc::Status PopplerServiceImpl::Parse(
           *msg.mutable_attachment() = std::move(meta);
           ++counts[pdfv1::PDF_FAMILY_ATTACHMENTS];
           return WriteUngated(gate, writer, msg);
-        });
+        },
+        &rejected_specs);
+    // The reader opens the bytes a second time, so what the load said is
+    // not said again.
+    engine_errors.TakeAfterReopen(std::nullopt, pdfv1::PDF_FAMILY_ATTACHMENTS,
+                                  &warnings);
+    if (rejected_specs > 0) {
+      pdfv1::ParseWarning& warning = warnings.emplace_back();
+      warning.set_family(pdfv1::PDF_FAMILY_ATTACHMENTS);
+      warning.set_message(std::to_string(rejected_specs) +
+                          " embedded file(s) have a file specification "
+                          "poppler rejects and are not listed");
+    }
     switch (read) {
       case AttachmentsRead::kDone:
         break;
@@ -697,8 +919,13 @@ grpc::Status PopplerServiceImpl::Parse(
   if (client_ok && want_fonts) {
     pdfv1::ParseResponse msg;
     auto* chunk = msg.mutable_fonts();
+    uint64_t unnamed = 0;
     for (const poppler::font_info& info : loaded.doc->fonts()) {
-      if (info.name().empty()) continue;
+      // Font ids are keyed by name, so a font without one has no entry.
+      if (info.name().empty()) {
+        ++unnamed;
+        continue;
+      }
       bool is_new = false;
       uint32_t id = fonts.Intern(info.name(), &is_new);
       if (!is_new) continue;
@@ -710,6 +937,13 @@ grpc::Status PopplerServiceImpl::Parse(
       ref->set_base_name(ValidUtf8(info.name()));
       ref->set_kind(MapFontKind(info.type()));
       ref->set_embedded(info.is_embedded());
+    }
+    engine_errors.Take(std::nullopt, pdfv1::PDF_FAMILY_FONTS, &warnings);
+    if (unnamed > 0) {
+      pdfv1::ParseWarning& warning = warnings.emplace_back();
+      warning.set_family(pdfv1::PDF_FAMILY_FONTS);
+      warning.set_message(std::to_string(unnamed) +
+                          " font(s) without a name are not in the font table");
     }
     if (chunk->fonts_size() > 0) {
       counts[pdfv1::PDF_FAMILY_FONTS] +=
@@ -727,9 +961,25 @@ grpc::Status PopplerServiceImpl::Parse(
   // cpp wrapper has no forms surface.
   std::map<int, std::vector<pdfv1::FormField>> form_fields;
   if (want_fields) {
-    form_fields = ReadFormFields(*resolved.bytes,
-                                 DocumentPassword(request->document()), begin,
-                                 end);
+    FormFieldsRead read = ReadFormFields(
+        *resolved.bytes, DocumentPassword(request->document()), begin, end);
+    engine_errors.TakeAfterReopen(std::nullopt, pdfv1::PDF_FAMILY_FORM_FIELDS,
+                                  &warnings);
+    if (read.document_unreadable) {
+      warn_unreadable(pdfv1::PDF_FAMILY_FORM_FIELDS,
+                      "its form fields are not listed");
+    }
+    for (const FormFieldsRead::MultipleSelection& multiple :
+         read.multiple_selections) {
+      pdfv1::ParseWarning& warning = warnings.emplace_back();
+      warning.set_page_index(static_cast<uint32_t>(multiple.page_index));
+      warning.set_family(pdfv1::PDF_FAMILY_FORM_FIELDS);
+      warning.set_message("form field \"" + multiple.field_name + "\" has " +
+                          std::to_string(multiple.selected) +
+                          " selected values; FormField.value carries the "
+                          "first only");
+    }
+    form_fields = std::move(read.fields);
   }
   // Page chunks carry only page-level families; a request for none of them
   // gets no chunks.
@@ -741,10 +991,18 @@ grpc::Status PopplerServiceImpl::Parse(
     pdfv1::ParseResponse page_msg;
     auto* chunk = page_msg.mutable_page();
     chunk->set_page_index(static_cast<uint32_t>(i));
+    // The page's fonts as poppler lists them, read the first time a cell
+    // shows a font the stream has not announced.
+    std::optional<std::vector<poppler::font_info>> page_fonts;
     if (want_text) {
       const TextFrame frame(*page);
       const auto boxes =
           page->text_list(poppler::page::text_list_include_font);
+      // text_list() returns the words it laid out before the content
+      // stream broke off, with nothing to tell them from a whole page;
+      // what poppler said about the stream is the only sign.
+      engine_errors.Take(static_cast<uint32_t>(i),
+                         pdfv1::PDF_FAMILY_TEXT_CELLS, &warnings);
       for (const auto& box : boxes) {
         auto* cell = chunk->add_text_cells();
         cell->set_text(ToUtf8(box.text()));
@@ -765,6 +1023,37 @@ grpc::Status PopplerServiceImpl::Parse(
               auto* ref = fonts_msg.mutable_fonts()->add_fonts();
               ref->set_font_id(id);
               ref->set_base_name(ValidUtf8(name));
+              // FontRef.embedded is a plain bool, so an entry with the
+              // name alone would read as "not embedded": the kind and the
+              // embedding come from the page's own font list.
+              if (!page_fonts.has_value()) {
+                std::unique_ptr<poppler::font_iterator> on_page(
+                    loaded.doc->create_font_iterator(i));
+                page_fonts.emplace();
+                if (on_page != nullptr && on_page->has_next()) {
+                  *page_fonts = on_page->next();
+                }
+                engine_errors.Take(static_cast<uint32_t>(i),
+                                   pdfv1::PDF_FAMILY_FONTS, &warnings);
+              }
+              bool described = false;
+              for (const poppler::font_info& info : *page_fonts) {
+                if (info.name() != name) continue;
+                ref->set_kind(MapFontKind(info.type()));
+                ref->set_embedded(info.is_embedded());
+                described = true;
+                break;
+              }
+              if (!described) {
+                pdfv1::ParseWarning& warning = warnings.emplace_back();
+                warning.set_page_index(static_cast<uint32_t>(i));
+                warning.set_family(pdfv1::PDF_FAMILY_FONTS);
+                warning.set_message(
+                    "font \"" + ValidUtf8(name) +
+                    "\" is used by text on this page and is not in "
+                    "poppler's font list for it; its kind and whether it is "
+                    "embedded are not known");
+              }
               ++counts[pdfv1::PDF_FAMILY_FONTS];
               client_ok = WriteUngated(gate, writer, fonts_msg);
               if (!client_ok) break;
@@ -802,6 +1091,25 @@ grpc::Status PopplerServiceImpl::Parse(
 grpc::Status PopplerServiceImpl::Render(
     grpc::ServerContext* context, const pdfv1::RenderRequest* request,
     grpc::ServerWriter<pdfv1::RenderResponse>* writer) {
+  ServerWriterSink<pdfv1::RenderResponse> sink(writer);
+  return RenderTo(context, request, nullptr, &sink);
+}
+
+namespace {
+
+// What poppler reported first since the last Take, as the tail of a status
+// message; empty when it said nothing.
+std::string SaidByPoppler(const PopplerErrorScope& errors) {
+  const std::string* first = errors.Find({});
+  return first != nullptr ? ": " + *first : std::string();
+}
+
+}  // namespace
+
+grpc::Status PopplerServiceImpl::RenderTo(
+    grpc::ServerContext* context, const pdfv1::RenderRequest* request,
+    const std::string* stream_bytes,
+    MessageSink<pdfv1::RenderResponse>* writer) {
   // dpi sizes the raster splash allocates, so NaN and infinity are refused
   // along with zero and negative values, and so is a dpi above the cap;
   // the per-page pixel cap below bounds what remains.
@@ -821,14 +1129,42 @@ grpc::Status PopplerServiceImpl::Render(
       return range;
     }
   }
-  const ResolvedBytes resolved = ResolveDocumentBytes(request->document(), cache_);
+  // The page's paper: the request's background laid over white, since a
+  // raster carries no transparency; white when the request sets none.
+  uint32_t paper = 0xffffff;
+  if (request->has_background()) {
+    const pdfv1::Color& color = request->background();
+    for (const double component :
+         {color.red(), color.green(), color.blue(), color.alpha()}) {
+      if (!std::isfinite(component)) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "background components must be finite numbers");
+      }
+    }
+    const double alpha = std::clamp(color.alpha(), 0.0, 1.0);
+    const auto channel = [alpha](double component) {
+      const double over_white =
+          std::clamp(component, 0.0, 1.0) * alpha + (1.0 - alpha);
+      return static_cast<uint32_t>(std::lround(over_white * 255.0));
+    };
+    paper = (channel(color.red()) << 16) | (channel(color.green()) << 8) |
+            channel(color.blue());
+  }
+  const ResolvedBytes resolved =
+      stream_bytes != nullptr ? StreamBytes(stream_bytes)
+                              : ResolveDocumentBytes(request->document(), cache_);
   if (resolved.invalid_argument) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, resolved.detail);
   }
   PopplerGate gate;
+  // What poppler says while it draws a page rides beside that page's
+  // raster (RenderResponse.warnings), so a partly drawn page is not handed
+  // out as a whole one.
+  PopplerErrorScope engine_errors;
   LoadedDocument loaded;
   if (resolved.status == pdfv1::LOAD_STATUS_OK) {
-    LoadDocument(*resolved.bytes, request->document(), &loaded);
+    LoadDocument(*resolved.bytes, request->document(), engine_errors,
+                 &loaded);
   } else {
     loaded.status = resolved.status;
     loaded.detail = resolved.detail;
@@ -846,9 +1182,22 @@ grpc::Status PopplerServiceImpl::Render(
 
   const auto [begin, end] = SelectPages(request->has_pages(), request->pages(),
                                         loaded.doc->pages());
+  // What loading and counting the pages said is about the document, not a
+  // page: Parse carries it in its trailer. Render's warnings are about the
+  // raster they ride with, so here it goes to the log, and stays off the
+  // first page.
+  {
+    std::vector<pdfv1::ParseWarning> load_said;
+    engine_errors.Take(std::nullopt, std::nullopt, &load_said);
+    for (const pdfv1::ParseWarning& said : load_said) {
+      std::fprintf(stderr, "grpc-poppler: Render: %s\n",
+                   said.message().c_str());
+    }
+  }
 
   poppler::page_renderer renderer;
   renderer.set_image_format(poppler::image::format_bgr24);
+  renderer.set_paper_color(0xff000000u | paper);
   for (int i = begin; i < end; ++i) {
     if (context->IsCancelled()) return grpc::Status::CANCELLED;
     pdfv1::RenderResponse msg;
@@ -859,7 +1208,8 @@ grpc::Status PopplerServiceImpl::Render(
       if (page == nullptr) {
         return grpc::Status(
             grpc::StatusCode::INTERNAL,
-            "poppler could not load page " + std::to_string(i));
+            "poppler could not load page " + std::to_string(i) +
+                SaidByPoppler(engine_errors));
       }
       // The raster's size is known before splash allocates it: the CropBox
       // at the requested dpi (rounded up here; splash rounds to nearest).
@@ -875,26 +1225,92 @@ grpc::Status PopplerServiceImpl::Render(
                 " pixels, above the limit of " +
                 std::to_string(limits_.max_raster_pixels));
       }
-      const poppler::image image = renderer.render_page(page.get(), dpi, dpi);
-      if (!image.is_valid()) {
-        return grpc::Status(
-            grpc::StatusCode::INTERNAL,
-            "poppler could not render page " + std::to_string(i));
-      }
       auto* raster = msg.mutable_raster();
-      raster->set_page_index(static_cast<uint32_t>(i));
-      raster->set_width_px(static_cast<uint32_t>(image.width()));
-      raster->set_height_px(static_cast<uint32_t>(image.height()));
-      raster->set_stride_bytes(static_cast<uint32_t>(image.bytes_per_row()));
-      raster->set_pixel_format(pdfv1::PIXEL_FORMAT_BGR8);
-      raster->set_dpi(dpi);
-      raster->set_pixels(image.const_data(),
-                         static_cast<size_t>(image.bytes_per_row()) *
-                             image.height());
+      if (request->omit_annotations()) {
+        // poppler-cpp's renderer always draws annotations; the page goes
+        // through the core API instead (src/poppler_render.h).
+        switch (RenderWithoutAnnotations(*resolved.bytes,
+                                         DocumentPassword(request->document()),
+                                         i, dpi, paper, raster)) {
+          case CoreRender::kRendered:
+            break;
+          case CoreRender::kDocumentUnreadable:
+            return grpc::Status(
+                grpc::StatusCode::INTERNAL,
+                "poppler's core API could not open the document to render "
+                "page " + std::to_string(i) + " without its annotations" +
+                    SaidByPoppler(engine_errors));
+          case CoreRender::kFailed:
+            return grpc::Status(
+                grpc::StatusCode::INTERNAL,
+                "poppler could not render page " + std::to_string(i) +
+                    SaidByPoppler(engine_errors));
+        }
+      } else {
+        const poppler::image image = renderer.render_page(page.get(), dpi, dpi);
+        if (!image.is_valid()) {
+          return grpc::Status(
+              grpc::StatusCode::INTERNAL,
+              "poppler could not render page " + std::to_string(i) +
+                  SaidByPoppler(engine_errors));
+        }
+        raster->set_page_index(static_cast<uint32_t>(i));
+        raster->set_width_px(static_cast<uint32_t>(image.width()));
+        raster->set_height_px(static_cast<uint32_t>(image.height()));
+        raster->set_stride_bytes(static_cast<uint32_t>(image.bytes_per_row()));
+        raster->set_pixel_format(pdfv1::PIXEL_FORMAT_BGR8);
+        raster->set_dpi(dpi);
+        raster->set_pixels(image.const_data(),
+                           static_cast<size_t>(image.bytes_per_row()) *
+                               image.height());
+      }
+      std::vector<pdfv1::ParseWarning> said;
+      engine_errors.Take(static_cast<uint32_t>(i),
+                         pdfv1::PDF_FAMILY_PAGE_RASTER, &said);
+      for (pdfv1::ParseWarning& warning : said) {
+        *msg.add_warnings() = std::move(warning);
+      }
     }
     if (!WriteUngated(gate, writer, msg)) return grpc::Status::OK;
   }
   return grpc::Status::OK;
+}
+
+grpc::Status PopplerServiceImpl::ParseStream(
+    grpc::ServerContext* context,
+    grpc::ServerReaderWriter<pdfv1::ParseStreamResponse, pdfv1::ParseStreamRequest>*
+        stream) {
+  ParseStreamHandlers handlers;
+  handlers.parse = [this, context](const pdfv1::ParseRequest& request,
+                                   const std::shared_ptr<std::string>& bytes,
+                                   MessageSink<pdfv1::ParseResponse>* sink,
+                                   RequestCancel*) {
+    return ParseTo(context, &request, bytes.get(), sink);
+  };
+  handlers.render = [this, context](const pdfv1::RenderRequest& request,
+                                    const std::shared_ptr<std::string>& bytes,
+                                    MessageSink<pdfv1::RenderResponse>* sink,
+                                    RequestCancel*) {
+    return RenderTo(context, &request, bytes.get(), sink);
+  };
+  handlers.verdict = [](pdfv1::BackendCapabilities* caps, pdfv1::LoadStatus status,
+                        const std::string& detail) {
+    LoadedDocument verdict;
+    verdict.status = status;
+    verdict.detail = detail;
+    FillCapabilities(verdict, caps);
+  };
+  handlers.sha256_hex = Sha256Hex;
+  // A verified upload is cached like a verified unary upload, so a client
+  // that falls back to Probe, Parse or Render can address it by hash.
+  handlers.verified = [this](const std::string& sha256,
+                             const std::shared_ptr<std::string>& bytes) {
+    cache_.Insert(sha256, *bytes);
+  };
+  ParseStreamLimits limits;
+  limits.max_document_bytes = kMaxStreamDocumentBytes;
+  limits.max_parallel_requests = kStreamParallelRequests;
+  return ServeParseStream(context, stream, handlers, limits);
 }
 
 grpc::Status PopplerServiceImpl::GetServiceInfo(
