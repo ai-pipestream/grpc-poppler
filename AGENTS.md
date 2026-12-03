@@ -38,6 +38,28 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
   `WriteUngated`, so a slow or stalled client cannot hold every other
   request behind it. Poppler objects are declared after the gate, so they
   are destroyed with it held. Page loops stop when the call is cancelled.
+- **poppler's error callback is ours** (`src/poppler_errors.h`). poppler
+  reports damage only through one process-wide callback;
+  `EnsurePopplerErrorCapture` installs it for good and a handler's
+  `PopplerErrorScope` collects what is said on its thread. Every piece of
+  poppler work in `ParseTo` is followed by a `Take` that turns it into
+  typed `ParseWarning`s for that page and family; new poppler work needs
+  its own `Take`, or its messages land on the next family. `RenderTo`
+  takes after each page and sends the warnings beside that page's raster
+  (`RenderResponse.warnings`). Never install
+  another callback (`poppler::set_debug_error_function`, a
+  `GlobalParamsIniter` with a lambda): the core API readers call
+  `EnsurePopplerErrorCapture` instead.
+- **What poppler-cpp does not expose comes from the core API**, through a
+  second core document over the same bytes: form fields
+  (`src/poppler_forms.cpp`), embedded files (`src/poppler_attachments.cpp`),
+  tagged / `/Trapped` / custom info keys / the encryption dictionary / the
+  outline with its targets (`src/poppler_document_facts.cpp`), and a page
+  rendered without its annotations (`src/poppler_render.cpp`, which must
+  keep the splash set-up of poppler-cpp's `page_renderer::render_page`).
+  Each reader reports "could not open" as a typed result and the handler
+  turns it into a `ParseWarning` or a failed status; none returns an empty
+  result for it.
 - **The content-addressed handshake** (`PdfDocument.sha256`) is served from
   an in-process LRU byte cache (`src/document_cache.h`), resolved once for
   all three RPCs in `ResolveDocumentBytes` (`src/poppler_service_impl.cpp`).
@@ -48,6 +70,12 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
   and `GRPC_POPPLER_CACHE_MAX_BYTES` (default 2 GiB). SHA-256 is boringssl's
   `SHA256` (`src/sha256.cpp`), linked from the `crypto` target gRPC already
   builds; do not add another crypto dependency.
+- `ParseStream` (bidi) lives in `src/parse_stream_session.*`: the session
+  assembles the chunked upload once and serves the open, `ParsePages` and
+  `RenderPages` through the same `ParseTo`/`RenderTo` bodies as `Parse` and
+  `Render` (the unary RPCs wrap their `ServerWriter` in a `MessageSink`), on
+  the stream's bytes, up to three requests of one stream at once. Uploads are
+  capped at 2 GiB; a verified upload goes into the document cache.
 - **Default port is 50071** (`GRPC_POPPLER_PORT` overrides). The PDF backend
   fleet owns 50069 (grpc-pdfium), 50070 (grpc-qparse), 50071 (grpc-poppler);
   the 50051 to 50053 defaults these services started with collide with
