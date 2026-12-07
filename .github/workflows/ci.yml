@@ -12,6 +12,8 @@ jobs:
   image:
     name: image ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
+    env:
+      DHI_TOKEN_SET: ${{ secrets.DOCKER_TOKEN != '' }}
     # Both architectures the publish workflow ships, each built natively.
     timeout-minutes: 360
     strategy:
@@ -20,6 +22,17 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
+      # GitHub passes no secrets to pull requests from forks, and its hosted
+      # runners pull dhi.io anonymously, so a fork PR there builds without
+      # the login. Forgejo always logs in: dhi.io answers anonymous pulls
+      # from it with 401, so a missing secret must fail here, not at the pull.
+      - name: Log in to Docker Hardened Images (dhi.io)
+        if: github.server_url != 'https://github.com' || env.DHI_TOKEN_SET == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DOCKER_USER }}
+          password: ${{ secrets.DOCKER_TOKEN }}
       - name: Build the image and run the test suite
         # The build stage runs the full ctest suite, so a green build proves
         # the tests pass; building the full image (not just the build stage)
