@@ -25,6 +25,12 @@ name: Publish Images
 # The amd64 leg builds on ubuntu-latest. The arm64 leg builds natively on
 # GitHub's hosted ubuntu-24.04-arm runner (free for this public repository);
 # no QEMU anywhere.
+#
+# Images publish from GitHub, the fleet's publishing forge; the Forgejo copy
+# of this workflow skips every job and pushes nothing. Forgejo Actions does
+# not implement the artifact protocol that actions/upload-artifact@v4 and
+# later speak (they stop with "not currently supported on GHES"), and the
+# build legs hand their digests to the publish job as artifacts.
 on:
   push:
     branches: [main]
@@ -45,6 +51,7 @@ env:
 jobs:
   tags:
     name: Resolve the tags
+    if: ${{ github.server_url == 'https://github.com' }}
     runs-on: ubuntu-latest
     outputs:
       # Empty on a plain main push: only :latest is republished.
@@ -52,7 +59,7 @@ jobs:
       # Always set: GRPC_POPPLER_BUILD_VERSION, what GetServiceInfo reports.
       build_version: ${{ steps.resolve.outputs.build_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Resolve the version and build version
         id: resolve
         shell: bash
@@ -84,6 +91,7 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     needs: tags
+    if: ${{ github.server_url == 'https://github.com' }}
     runs-on: ${{ matrix.runner }}
     # Native arm64 poppler + gRPC compiles on the 4-core hosted arm runner
     # are the slowest leg of the family; give it the biggest timeout.
@@ -103,13 +111,19 @@ jobs:
             # stays 8 for the amd64 leg.
             build_jobs: 4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
       - name: Log in to Docker Hub (docker.io)
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: docker.io
+          username: ${{ secrets.DOCKER_USER }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      - name: Log in to Docker Hardened Images (dhi.io)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: dhi.io
           username: ${{ secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_TOKEN }}
       - name: Name the repository and normalize the platform
@@ -121,7 +135,7 @@ jobs:
           echo "platform_pair=${PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
       - name: Build (runs the test suite in the build stage) and push by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -152,7 +166,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/digests"
           touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
       - name: Upload the digest for the publish job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digest-${{ steps.names.outputs.platform_pair }}
           path: ${{ runner.temp }}/digests/*
@@ -165,20 +179,20 @@ jobs:
     # Runs even when a build leg failed: with only one digest recorded,
     # scripts/publish-manifests.sh finds fewer digests than platforms and
     # refuses to tag anything.
-    if: ${{ !cancelled() && needs.tags.result == 'success' }}
+    if: ${{ github.server_url == 'https://github.com' && !cancelled() && needs.tags.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Download the digests that passed their smoke gate
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
           pattern: digest-*
           merge-multiple: true
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
       - name: Log in to Docker Hub (docker.io)
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: docker.io
           username: ${{ secrets.DOCKER_USER }}
