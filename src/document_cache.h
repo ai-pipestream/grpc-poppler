@@ -7,6 +7,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -51,6 +52,28 @@ class DocumentCache {
     return it->second.bytes;
   }
 
+  // Whether poppler rebuilt the cross-reference table to open the cached
+  // document (src/poppler_load.h), once a request has found out; nullopt
+  // while nobody has, or when the bytes are not cached. The answer lives
+  // and dies with the bytes, so a document addressed by hash is opened a
+  // second time once, not on every call. Neither call refreshes the LRU
+  // position: the request that asks has just looked the bytes up.
+  std::optional<bool> XrefRebuilt(const std::string& sha256_hex) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(sha256_hex);
+    if (it == entries_.end()) return std::nullopt;
+    return it->second.xref_rebuilt;
+  }
+
+  // Records the answer for cached bytes; a hash whose bytes are not cached
+  // (never stored, or evicted since) records nothing.
+  void RecordXrefRebuilt(const std::string& sha256_hex, bool rebuilt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(sha256_hex);
+    if (it == entries_.end()) return;
+    it->second.xref_rebuilt = rebuilt;
+  }
+
   // Caches bytes under their verified hash. A document larger than the byte
   // ceiling (or a disabled cache) is simply never stored.
   void Insert(const std::string& sha256_hex, const std::string& bytes) {
@@ -64,7 +87,7 @@ class DocumentCache {
     lru_.push_front(sha256_hex);
     entries_.emplace(sha256_hex,
                      Entry{std::make_shared<const std::string>(bytes),
-                           lru_.begin()});
+                           lru_.begin(), std::nullopt});
     total_bytes_ += bytes.size();
     while (entries_.size() > limits_.max_documents ||
            total_bytes_ > limits_.max_bytes) {
@@ -79,6 +102,7 @@ class DocumentCache {
   struct Entry {
     std::shared_ptr<const std::string> bytes;
     std::list<std::string>::iterator lru_it;
+    std::optional<bool> xref_rebuilt;
   };
 
   const Limits limits_;

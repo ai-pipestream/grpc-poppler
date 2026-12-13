@@ -38,6 +38,26 @@ int CoreLoadErrorCode(const std::string& data,
   return doc.isOk() ? errNone : doc.getErrorCode();
 }
 
+bool CoreXrefRebuiltAtLoad(const std::string& data,
+                           const std::optional<std::string>& password) {
+  EnsurePopplerErrorCapture();
+  std::optional<GooString> owner;
+  std::optional<GooString> user;
+  if (password.has_value()) {
+    owner.emplace(*password);
+    user.emplace(*password);
+  }
+  bool rebuilt = false;
+  // MemStream borrows the bytes; `data` outlives the document. The
+  // callback runs inside the constructor, and nothing reads the document
+  // after it, so only the open's rebuilds are counted.
+  PDFDoc doc(std::make_unique<MemStream>(data.data(), 0,
+                                         static_cast<Goffset>(data.size()),
+                                         Object::null()),
+             owner, user, [&rebuilt] { rebuilt = true; });
+  return rebuilt;
+}
+
 const char* CoreLoadErrorWords(int code) {
   switch (code) {
     case errNone:

@@ -66,6 +66,35 @@ void SetDeadline(grpc::ClientContext* ctx) {
 
 bool Near(double a, double b) { return std::abs(a - b) < 0.01; }
 
+// hello.pdf with its startxref three bytes short of the table ("bj" of the
+// "endobj" before "xref"): a sound document poppler opens only by
+// rebuilding the cross-reference table from a scan of the file. Empty when
+// hello.pdf no longer ends the way this expects.
+std::string WithWrongStartxref(const std::string& hello) {
+  std::string damaged = hello;
+  const size_t at = damaged.rfind("startxref\n402\n");
+  if (at == std::string::npos ||
+      damaged.compare(402, 4, "xref") != 0) {
+    return {};
+  }
+  damaged.replace(at + 10, 3, "399");
+  return damaged;
+}
+
+// How many of the warnings say, on the document (no page, no family), that
+// poppler rebuilt the cross-reference table to open it.
+int XrefRebuiltWarnings(const std::vector<pdfv1::ParseWarning>& warnings) {
+  int count = 0;
+  for (const pdfv1::ParseWarning& warning : warnings) {
+    if (!warning.has_page_index() && !warning.has_family() &&
+        warning.message().find("rebuilt the cross-reference table") !=
+            std::string::npos) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 // The quad of text read left to right in page space: lower-left,
 // lower-right, upper-right, upper-left of its box.
 bool QuadReadsLeftToRight(const pdfv1::Quad& q, const pdfv1::BoundingBox& b) {
@@ -1173,6 +1202,72 @@ int main(int argc, char** argv) {
     Check(clean.status.ok() && clean.warnings.empty(),
           "a clean document parses without warnings");
   }
+  // A sound document whose startxref points a few bytes short of its
+  // table opens only because poppler rebuilds the table by scanning the
+  // file, and poppler's error callback says nothing of that. The core
+  // open's xrefReconstructedCallback does, and Parse tells it once, on the
+  // document: also when the bytes come by hash and the answer comes from
+  // the document cache. Nothing but the open reads the core document, so
+  // the rebuild counted is the one the open made.
+  {
+    const std::string wrong_startxref = WithWrongStartxref(hello);
+    Check(!wrong_startxref.empty(), "hello.pdf has the startxref to damage");
+    const Warned rebuilt = parse_warned(*stub, wrong_startxref, {});
+    Check(rebuilt.status.ok() && rebuilt.page_text.count(0) == 1 &&
+              rebuilt.page_text.at(0).find("Hello") != std::string::npos,
+          "a document with a wrong startxref still parses");
+    Check(XrefRebuiltWarnings(rebuilt.warnings) == 1,
+          "a table rebuilt at load is one warning on the document");
+    Check(rebuilt.warnings.size() == 1,
+          "the rebuild is all that is said about a sound document");
+
+    const std::string wrong_hash = grpc_poppler::Sha256Hex(wrong_startxref);
+    auto parse_by_hash = [&stub, &wrong_hash](const std::string* data) {
+      std::vector<pdfv1::ParseWarning> warnings;
+      grpc::ClientContext ctx;
+      SetDeadline(&ctx);
+      pdfv1::ParseRequest request;
+      if (data != nullptr) request.mutable_document()->set_data(*data);
+      request.mutable_document()->set_sha256(wrong_hash);
+      auto reader = stub->Parse(&ctx, request);
+      pdfv1::ParseResponse msg;
+      bool loaded = false;
+      while (reader->Read(&msg)) {
+        if (msg.has_header()) {
+          loaded = msg.header().capabilities().load_status() ==
+                   pdfv1::LOAD_STATUS_OK;
+        }
+        if (msg.has_trailer()) {
+          warnings.assign(msg.trailer().warnings().begin(),
+                          msg.trailer().warnings().end());
+        }
+      }
+      return reader->Finish().ok() && loaded ? XrefRebuiltWarnings(warnings)
+                                             : -1;
+    };
+    Check(parse_by_hash(&wrong_startxref) == 1,
+          "the upload that caches the bytes is told of the rebuild");
+    Check(parse_by_hash(nullptr) == 1,
+          "a call by hash alone is told of the rebuild, from the cache");
+    Check(parse_by_hash(nullptr) == 1, "and so is the next one");
+  }
+  // The answer lives beside the bytes: unknown until recorded, recorded
+  // only for cached bytes, and gone with them.
+  {
+    grpc_poppler::DocumentCache cache({.max_documents = 1, .max_bytes = 1024});
+    cache.Insert("a", "bytes a");
+    Check(!cache.XrefRebuilt("a").has_value(),
+          "nothing is known of new bytes");
+    cache.RecordXrefRebuilt("a", true);
+    cache.RecordXrefRebuilt("b", true);
+    Check(cache.XrefRebuilt("a") == std::optional<bool>(true),
+          "the answer is kept beside the bytes");
+    Check(!cache.XrefRebuilt("b").has_value(),
+          "no answer is kept for bytes that are not cached");
+    cache.Insert("c", "bytes c");
+    Check(!cache.XrefRebuilt("a").has_value(),
+          "the answer goes when its bytes are evicted");
+  }
 
   // Render says the same things beside the raster they are about: poppler
   // draws damaged_content.pdf's page 1 without the operator it did not
@@ -1240,6 +1335,11 @@ int main(int argc, char** argv) {
     const auto rebuilt = render_warned(*stub, wrong_xref, &status);
     Check(status.ok() && rebuilt.size() == 1 && rebuilt.at(0).empty(),
           "what loading said does not ride on a page's raster");
+    const auto rebuilt_at_load =
+        render_warned(*stub, WithWrongStartxref(hello), &status);
+    Check(status.ok() && rebuilt_at_load.size() == 1 &&
+              rebuilt_at_load.at(0).empty(),
+          "a table rebuilt at load does not ride on a page's raster");
   }
 
   // Render honours the request's background and omit_annotations. The
@@ -1809,6 +1909,33 @@ int main(int argc, char** argv) {
     Check(fresh_stub->Probe(&ctx, request, &response).ok() &&
               response.capabilities().load_status() == pdfv1::LOAD_STATUS_OK,
           "a ParseStream upload is cached for Probe by hash");
+
+    // A rebuilt table reaches a ParseStream's trailers too: the open's
+    // parse and a later ParsePages each say it once, whether the upload
+    // is cached by the open's hash or not.
+    const std::string wrong_startxref = WithWrongStartxref(hello);
+    for (const bool with_hash : {true, false}) {
+      pdfv1::ParseStreamOpen open;
+      open.add_families(pdfv1::PDF_FAMILY_TEXT_CELLS);
+      if (with_hash) open.set_sha256(grpc_poppler::Sha256Hex(wrong_startxref));
+      const parse_stream_checks::StreamRun run = parse_stream_checks::Run(
+          fresh_stub.get(),
+          parse_stream_checks::Upload(
+              open, wrong_startxref, wrong_startxref.size(),
+              {{1, parse_stream_checks::ParseMessage(1)}}));
+      auto trailer_says = [&run](uint32_t id) {
+        const auto parse = run.ParseOf(id);
+        if (parse.empty() || !parse.back()->has_trailer()) return -1;
+        const auto& warnings = parse.back()->trailer().warnings();
+        return XrefRebuiltWarnings(
+            std::vector<pdfv1::ParseWarning>(warnings.begin(), warnings.end()));
+      };
+      Check(run.status.ok() && trailer_says(0) == 1 && trailer_says(1) == 1,
+            with_hash ? "ParseStream: each trailer names the rebuilt table, "
+                        "cached by the open's hash"
+                      : "ParseStream: each trailer names the rebuilt table, "
+                        "uncached");
+    }
     fresh_server->Shutdown();
   }
 

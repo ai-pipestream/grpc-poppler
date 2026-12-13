@@ -28,4 +28,16 @@ inline constexpr int kCoreErrorEncrypted = 4;
 // The code in words, for a load_detail.
 const char* CoreLoadErrorWords(int code);
 
+// Whether poppler had to rebuild the document's cross-reference table to
+// open it, by scanning the file (a startxref that points nowhere useful, a
+// damaged table). poppler tells of that rebuild only through the core
+// PDFDoc's xrefReconstructedCallback, not through its error callback, and
+// poppler-cpp's open takes no such callback, so this opens a core document
+// over the same bytes with the same password. Only what opening the
+// document took counts: the core document is closed before anything else
+// is read from it. What poppler reports while opening goes to the caller's
+// PopplerErrorScope.
+bool CoreXrefRebuiltAtLoad(const std::string& data,
+                           const std::optional<std::string>& password);
+
 }  // namespace grpc_poppler

@@ -63,6 +63,11 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
 - **The content-addressed handshake** (`PdfDocument.sha256`) is served from
   an in-process LRU byte cache (`src/document_cache.h`), resolved once for
   all three RPCs in `ResolveDocumentBytes` (`src/poppler_service_impl.cpp`).
+  The cache also keeps, beside each entry's bytes, whether poppler rebuilt
+  the cross-reference table to open them (`XrefRebuiltAtLoad`): poppler
+  says that only through the core `PDFDoc`'s `xrefReconstructedCallback`,
+  so a core open finds out once per cached document and `Parse` warns of
+  it on the document.
   Cache misses and hash mismatches are typed `LoadStatus` verdicts
   (`BYTES_REQUIRED` on `Probe` capabilities / `Parse` header / `Render`
   head), never gRPC errors; empty `data` with no `sha256` is
