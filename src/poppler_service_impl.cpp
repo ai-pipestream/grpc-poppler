@@ -133,6 +133,10 @@ struct ResolvedBytes {
   std::string detail;
   const std::string* bytes = nullptr;
   std::shared_ptr<const std::string> cached;
+  // The bytes' hash, when this server has checked it: the key their cache
+  // entry (and what is known about them beside it) goes by. Empty when the
+  // request carried bytes and no hash.
+  std::string sha256_hex;
   bool invalid_argument = false;
 };
 
@@ -152,6 +156,7 @@ ResolvedBytes ResolveDocumentBytes(const pdfv1::PdfDocument& document,
       return out;
     }
     out.bytes = out.cached.get();
+    out.sha256_hex = document.sha256();
     return out;
   }
   out.bytes = &document.data();
@@ -163,6 +168,7 @@ ResolvedBytes ResolveDocumentBytes(const pdfv1::PdfDocument& document,
     return out;
   }
   cache.Insert(document.sha256(), document.data());
+  out.sha256_hex = document.sha256();
   return out;
 }
 
@@ -178,10 +184,13 @@ constexpr uint64_t kMaxStreamDocumentBytes = 2ull * 1024 * 1024 * 1024;
 constexpr unsigned kStreamParallelRequests = 3;
 
 // A ParseStream's upload: complete, and checked against the open's sha256
-// by the session already.
-ResolvedBytes StreamBytes(const std::string* bytes) {
+// by the session already. The session hashed the upload itself and names
+// that hash in every request's document.
+ResolvedBytes StreamBytes(const std::string* bytes,
+                          const pdfv1::PdfDocument& document) {
   ResolvedBytes out;
   out.bytes = bytes;
+  out.sha256_hex = document.sha256();
   return out;
 }
 
@@ -192,6 +201,34 @@ std::optional<std::string> DocumentPassword(
   if (!document.has_password()) return std::nullopt;
   return document.password();
 }
+
+// Whether poppler rebuilt the cross-reference table to open a document
+// that loaded (src/poppler_load.h). poppler says nothing of it through its
+// error callback, so a repaired document would pass for a sound one. The
+// answer is kept beside the bytes in the document cache: a document
+// addressed by hash, a ParseStream upload included, is opened a second time
+// for it once, not on every call. Bytes sent without a hash are opened
+// again on each call.
+bool XrefRebuiltAtLoad(const ResolvedBytes& resolved,
+                       const pdfv1::PdfDocument& document,
+                       DocumentCache& cache) {
+  if (!resolved.sha256_hex.empty()) {
+    if (const std::optional<bool> known = cache.XrefRebuilt(resolved.sha256_hex)) {
+      return *known;
+    }
+  }
+  const bool rebuilt =
+      CoreXrefRebuiltAtLoad(*resolved.bytes, DocumentPassword(document));
+  if (!resolved.sha256_hex.empty()) {
+    cache.RecordXrefRebuilt(resolved.sha256_hex, rebuilt);
+  }
+  return rebuilt;
+}
+
+// The document-level warning for a rebuilt cross-reference table.
+constexpr const char* kXrefRebuiltWarning =
+    "poppler rebuilt the cross-reference table by scanning the file to open "
+    "the document: startxref or the table is damaged";
 
 // Loads the document, or says why it does not load. poppler-cpp tells
 // only "not opened" from "opened but locked", so the verdict for a
@@ -586,7 +623,7 @@ grpc::Status PopplerServiceImpl::ParseTo(
     }
   }
   const ResolvedBytes resolved =
-      stream_bytes != nullptr ? StreamBytes(stream_bytes)
+      stream_bytes != nullptr ? StreamBytes(stream_bytes, request->document())
                               : ResolveDocumentBytes(request->document(), cache_);
   if (resolved.invalid_argument) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, resolved.detail);
@@ -619,6 +656,13 @@ grpc::Status PopplerServiceImpl::ParseTo(
   // What loading the document said (a rebuilt xref table, a damaged page
   // tree) is about the document as a whole: no page, no family.
   engine_errors.Take(std::nullopt, std::nullopt, &warnings);
+  if (loaded.status == pdfv1::LOAD_STATUS_OK) {
+    if (XrefRebuiltAtLoad(resolved, request->document(), cache_)) {
+      warnings.emplace_back().set_message(kXrefRebuiltWarning);
+    }
+    // A core open that found out says again what the load said.
+    engine_errors.TakeAfterReopen(std::nullopt, std::nullopt, &warnings);
+  }
   // Pages the document counts but poppler cannot load (a page tree that
   // holds fewer pages than its /Count): left out of the inventory, and
   // each named by a warning in the trailer.
@@ -1151,7 +1195,7 @@ grpc::Status PopplerServiceImpl::RenderTo(
             channel(color.blue());
   }
   const ResolvedBytes resolved =
-      stream_bytes != nullptr ? StreamBytes(stream_bytes)
+      stream_bytes != nullptr ? StreamBytes(stream_bytes, request->document())
                               : ResolveDocumentBytes(request->document(), cache_);
   if (resolved.invalid_argument) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, resolved.detail);
@@ -1189,6 +1233,10 @@ grpc::Status PopplerServiceImpl::RenderTo(
   {
     std::vector<pdfv1::ParseWarning> load_said;
     engine_errors.Take(std::nullopt, std::nullopt, &load_said);
+    if (XrefRebuiltAtLoad(resolved, request->document(), cache_)) {
+      load_said.emplace_back().set_message(kXrefRebuiltWarning);
+    }
+    engine_errors.TakeAfterReopen(std::nullopt, std::nullopt, &load_said);
     for (const pdfv1::ParseWarning& said : load_said) {
       std::fprintf(stderr, "grpc-poppler: Render: %s\n",
                    said.message().c_str());

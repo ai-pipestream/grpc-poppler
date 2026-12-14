@@ -158,8 +158,8 @@ is the one sign of that damage). If poppler's core API cannot open the document 
 attachment is listed and a warning says so.
 
 What poppler itself reports reaches the caller the same way. poppler tells
-of a damaged content stream, a stream that does not decode or an xref
-table it had to rebuild only through its error callback, and hands back
+of a damaged content stream, a stream that does not decode or an object
+the xref table did not lead to only through its error callback, and hands back
 whatever it could still read, so `Parse` collects that callback for the
 request (`src/poppler_errors.h`) and puts each message in the trailer as a
 `ParseWarning` on the page and the family it was reading: no page and no
@@ -176,6 +176,18 @@ family, so a raster with warnings may be missing part of the page. What
 loading the document said is `Parse`'s to tell; in `Render` it goes to the
 service log, as everything poppler says in `Probe` does (the contract has
 no warning field there).
+
+One repair poppler does not say through that callback: a document whose
+`startxref` points nowhere useful opens because poppler rebuilds the
+cross-reference table from a scan of the file, silently. poppler-cpp's open
+cannot tell, so a core document is opened over the same bytes with
+poppler's `xrefReconstructedCallback` (`src/poppler_load.h`), and a
+rebuild there is a document-level `ParseWarning` (no page, no family)
+starting `poppler rebuilt the cross-reference table` (in `Render`, a log
+line). The answer is kept beside the bytes in the document cache, so a
+document addressed by hash, a `ParseStream` upload whose open carries its
+hash included, pays for that second open once; bytes sent without a hash
+pay on every call.
 
 A set `PageRange` must have `end` greater than `begin`, the contract's one
 rule for it; anything else is `INVALID_ARGUMENT`. An `end` past the
