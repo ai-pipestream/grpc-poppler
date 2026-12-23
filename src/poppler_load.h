@@ -4,8 +4,15 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace grpc_poppler {
+
+// Whether the bytes carry a "%PDF-" header where poppler looks for one:
+// anywhere in the first 1024 bytes, not only at byte 0. poppler then reads
+// every offset of the file from the header on (PDFDoc::checkHeader), so a
+// file with a byte order mark, blank lines or mail headers in front opens.
+bool HasPdfHeader(std::string_view data);
 
 // poppler's own verdict on a document poppler-cpp did not open: the
 // PDFDoc::getErrorCode() of a core document opened over the same bytes

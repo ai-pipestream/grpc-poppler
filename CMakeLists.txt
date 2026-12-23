@@ -192,3 +192,21 @@ target_include_directories(poppler_contract_test PRIVATE src)
 target_link_libraries(poppler_contract_test PRIVATE pdf_backend_proto PkgConfig::POPPLER_CPP PkgConfig::POPPLER_CORE crypto grpc_poppler_flags)
 add_test(NAME poppler_contract COMMAND poppler_contract_test
   "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")
+
+add_executable(poppler_header_format_test
+  test/header_and_format_test.cpp
+  src/parse_stream_session.cpp
+  src/poppler_service_impl.cpp
+  src/poppler_forms.cpp
+  src/poppler_attachments.cpp
+  src/poppler_errors.cpp
+  src/poppler_document_facts.cpp
+  src/poppler_load.cpp
+  src/poppler_render.cpp
+  src/utf8.cpp
+  src/document_cache.cpp
+  src/sha256.cpp)
+target_include_directories(poppler_header_format_test PRIVATE src)
+target_link_libraries(poppler_header_format_test PRIVATE pdf_backend_proto PkgConfig::POPPLER_CPP PkgConfig::POPPLER_CORE crypto grpc_poppler_flags)
+add_test(NAME poppler_header_format COMMAND poppler_header_format_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")

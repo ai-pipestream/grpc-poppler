@@ -18,8 +18,6 @@
 
 #include <poppler/cpp/poppler-document.h>
 #include <poppler/cpp/poppler-font.h>
-#include <poppler/cpp/poppler-image.h>
-#include <poppler/cpp/poppler-page-renderer.h>
 #include <poppler/cpp/poppler-page.h>
 #include <poppler/cpp/poppler-toc.h>
 #include <poppler/cpp/poppler-version.h>
@@ -249,9 +247,9 @@ constexpr const char* kXrefRebuiltWarning =
 // load_detail carries the code and poppler's message.
 void LoadDocument(const std::string& data, const pdfv1::PdfDocument& request,
                   const PopplerErrorScope& errors, LoadedDocument* out) {
-  if (data.rfind("%PDF-", 0) != 0) {
+  if (!HasPdfHeader(data)) {
     out->status = pdfv1::LOAD_STATUS_NOT_PDF;
-    out->detail = "missing %PDF- header";
+    out->detail = "no %PDF- header in the first 1024 bytes";
     return;
   }
   std::string owner;
@@ -323,6 +321,22 @@ void LoadDocument(const std::string& data, const pdfv1::PdfDocument& request,
       out->status = pdfv1::LOAD_STATUS_ENGINE_ERROR;
       out->detail = with_message(errors.Find({}));
       return;
+  }
+}
+
+// Loads the bytes the request resolved to, or passes on why there are none.
+// A failure's detail names the caller's doc_id when it sent one.
+void LoadResolved(const ResolvedBytes& resolved,
+                  const pdfv1::PdfDocument& request,
+                  const PopplerErrorScope& errors, LoadedDocument* out) {
+  if (resolved.status == pdfv1::LOAD_STATUS_OK) {
+    LoadDocument(*resolved.bytes, request, errors, out);
+  } else {
+    out->status = resolved.status;
+    out->detail = resolved.detail;
+  }
+  if (out->status != pdfv1::LOAD_STATUS_OK && request.has_doc_id()) {
+    out->detail += " (doc_id " + request.doc_id() + ")";
   }
 }
 
@@ -595,13 +609,7 @@ grpc::Status PopplerServiceImpl::Probe(grpc::ServerContext* /*context*/,
   // probing goes to the log when this closes.
   PopplerErrorScope engine_errors;
   LoadedDocument loaded;
-  if (resolved.status == pdfv1::LOAD_STATUS_OK) {
-    LoadDocument(*resolved.bytes, request->document(), engine_errors,
-                 &loaded);
-  } else {
-    loaded.status = resolved.status;
-    loaded.detail = resolved.detail;
-  }
+  LoadResolved(resolved, request->document(), engine_errors, &loaded);
   FillCapabilities(loaded, response->mutable_capabilities());
   return grpc::Status::OK;
 }
@@ -637,13 +645,7 @@ grpc::Status PopplerServiceImpl::ParseTo(
   PopplerErrorScope engine_errors;
   std::vector<pdfv1::ParseWarning> warnings;
   LoadedDocument loaded;
-  if (resolved.status == pdfv1::LOAD_STATUS_OK) {
-    LoadDocument(*resolved.bytes, request->document(), engine_errors,
-                 &loaded);
-  } else {
-    loaded.status = resolved.status;
-    loaded.detail = resolved.detail;
-  }
+  LoadResolved(resolved, request->document(), engine_errors, &loaded);
 
   const int page_count =
       loaded.status == pdfv1::LOAD_STATUS_OK ? loaded.doc->pages() : 0;
@@ -1206,13 +1208,7 @@ grpc::Status PopplerServiceImpl::RenderTo(
   // out as a whole one.
   PopplerErrorScope engine_errors;
   LoadedDocument loaded;
-  if (resolved.status == pdfv1::LOAD_STATUS_OK) {
-    LoadDocument(*resolved.bytes, request->document(), engine_errors,
-                 &loaded);
-  } else {
-    loaded.status = resolved.status;
-    loaded.detail = resolved.detail;
-  }
+  LoadResolved(resolved, request->document(), engine_errors, &loaded);
   if (loaded.status != pdfv1::LOAD_STATUS_OK) {
     // The contract types load failures in a one-message head, never as a
     // bare gRPC error.
@@ -1243,9 +1239,13 @@ grpc::Status PopplerServiceImpl::RenderTo(
     }
   }
 
-  poppler::page_renderer renderer;
-  renderer.set_image_format(poppler::image::format_bgr24);
-  renderer.set_paper_color(0xff000000u | paper);
+  const RasterLayout layout = LayoutFor(request->pixel_format());
+  // The pixel limit is what fits the message at three bytes a pixel; a
+  // four-byte layout reaches the same bytes with fewer pixels.
+  const uint64_t max_pixels =
+      layout.bytes_per_pixel <= 3
+          ? limits_.max_raster_pixels
+          : limits_.max_raster_pixels / layout.bytes_per_pixel * 3;
   for (int i = begin; i < end; ++i) {
     if (context->IsCancelled()) return grpc::Status::CANCELLED;
     pdfv1::RenderResponse msg;
@@ -1265,13 +1265,12 @@ grpc::Status PopplerServiceImpl::RenderTo(
       const double scale = dpi / 72.0;
       const double pixels =
           std::ceil(box.width() * scale) * std::ceil(box.height() * scale);
-      if (pixels > static_cast<double>(limits_.max_raster_pixels)) {
+      if (pixels > static_cast<double>(max_pixels)) {
         return grpc::Status(
             grpc::StatusCode::RESOURCE_EXHAUSTED,
             "page " + std::to_string(i) + " at " + FormatNumber(dpi) +
                 " dpi would be " + FormatNumber(pixels) +
-                " pixels, above the limit of " +
-                std::to_string(limits_.max_raster_pixels));
+                " pixels, above the limit of " + std::to_string(max_pixels));
       }
       auto* raster = msg.mutable_raster();
       if (request->omit_annotations()) {
@@ -1279,7 +1278,7 @@ grpc::Status PopplerServiceImpl::RenderTo(
         // through the core API instead (src/poppler_render.h).
         switch (RenderWithoutAnnotations(*resolved.bytes,
                                          DocumentPassword(request->document()),
-                                         i, dpi, paper, raster)) {
+                                         i, dpi, paper, layout, raster)) {
           case CoreRender::kRendered:
             break;
           case CoreRender::kDocumentUnreadable:
@@ -1294,23 +1293,11 @@ grpc::Status PopplerServiceImpl::RenderTo(
                 "poppler could not render page " + std::to_string(i) +
                     SaidByPoppler(engine_errors));
         }
-      } else {
-        const poppler::image image = renderer.render_page(page.get(), dpi, dpi);
-        if (!image.is_valid()) {
-          return grpc::Status(
-              grpc::StatusCode::INTERNAL,
-              "poppler could not render page " + std::to_string(i) +
-                  SaidByPoppler(engine_errors));
-        }
-        raster->set_page_index(static_cast<uint32_t>(i));
-        raster->set_width_px(static_cast<uint32_t>(image.width()));
-        raster->set_height_px(static_cast<uint32_t>(image.height()));
-        raster->set_stride_bytes(static_cast<uint32_t>(image.bytes_per_row()));
-        raster->set_pixel_format(pdfv1::PIXEL_FORMAT_BGR8);
-        raster->set_dpi(dpi);
-        raster->set_pixels(image.const_data(),
-                           static_cast<size_t>(image.bytes_per_row()) *
-                               image.height());
+      } else if (!RenderWithAnnotations(*page, i, dpi, paper, layout, raster)) {
+        return grpc::Status(
+            grpc::StatusCode::INTERNAL,
+            "poppler could not render page " + std::to_string(i) +
+                SaidByPoppler(engine_errors));
       }
       std::vector<pdfv1::ParseWarning> said;
       engine_errors.Take(static_cast<uint32_t>(i),

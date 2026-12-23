@@ -21,6 +21,15 @@ static_assert(kCoreErrorNone == errNone && kCoreErrorBadCatalog == errBadCatalog
                   kCoreErrorEncrypted == errEncrypted,
               "poppler's load error codes moved");
 
+bool HasPdfHeader(std::string_view data) {
+  // PDFDoc::checkHeader reads headerSearchSize bytes and tries every start
+  // below that count less five.
+  constexpr size_t kSearchSize = 1024;
+  constexpr std::string_view kHeader = "%PDF-";
+  return data.substr(0, kSearchSize - 1).find(kHeader) !=
+         std::string_view::npos;
+}
+
 int CoreLoadErrorCode(const std::string& data,
                       const std::optional<std::string>& password) {
   EnsurePopplerErrorCapture();

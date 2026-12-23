@@ -45,7 +45,10 @@ fills what the cpp wrapper keeps to itself: whether the document is tagged,
 `/Trapped` and the info keys outside the standard set, the encryption
 dictionary's handler, revision, key length and raw permissions, and each
 outline item's target (a page destination, explicit or named, or a URI).
-`Render` honours `background` (the page's paper, laid over white when it is
+`Render` answers in the `pixel_format` the request asks for (BGR8 when it
+names none; the four-byte layouts are opaque, and GRAY8 is splash's own gray
+rendering, so antialiased edges can differ by a few levels from a converted
+BGR8). It honours `background` (the page's paper, laid over white when it is
 not opaque) and `omit_annotations`; the cpp renderer always draws
 annotations, so a page without them is drawn through the core API with the
 same splash set-up (`src/poppler_render.cpp`). The poppler build installs
@@ -118,13 +121,17 @@ verdict comes from poppler's core error code for the same bytes
 
 | The document | `load_status` |
 |---|---|
+| has no `%PDF-` header in its first 1024 bytes | `NOT_PDF` |
 | is damaged past opening, or its catalog cannot be read | `CORRUPT`, with or without a password in the request |
 | is encrypted and no password was sent | `PASSWORD_REQUIRED` |
 | is encrypted and the password sent does not open it | `PASSWORD_INCORRECT` |
 | is encrypted by a security handler poppler does not have, or a Standard handler revision or dictionary it cannot use | `UNSUPPORTED_ENCRYPTION`, with or without a password: no password opens it |
 | fails for any other reason | `ENGINE_ERROR` |
 
-`load_detail` carries poppler's error code and its message. poppler itself
+The header need not be at byte 0: poppler counts the file's offsets from it.
+
+`load_detail` carries poppler's error code and its message, and the request's
+`doc_id` when it has one. poppler itself
 opens a document whose Standard handler dictionary it cannot use as if it
 were not encrypted, and would hand out the encrypted strings and streams as
 they are; this service answers `UNSUPPORTED_ENCRYPTION` instead.
@@ -139,7 +146,7 @@ inside the server's 520 MiB message limit:
 |---|---|---|
 | Attachment data (`include_attachment_data`) | 256 MiB decoded, per attachment | the attachment is listed without `data`; the trailer carries a `ParseWarning` naming it |
 | Render `dpi` | 1200 | `INVALID_ARGUMENT`, as are zero, negative, NaN and infinite values |
-| Pixels per rendered page | 150 million (a 450 MB BGR raster) | `RESOURCE_EXHAUSTED`, checked from the page size before splash allocates |
+| Pixels per rendered page | 150 million (a 450 MB BGR raster); three quarters of that for the four-byte layouts, the same bytes | `RESOURCE_EXHAUSTED`, checked from the page size before splash allocates |
 
 A page poppler cannot load or render ends the Render stream with
 `INTERNAL` naming the page, rather than being left out of the stream (the
