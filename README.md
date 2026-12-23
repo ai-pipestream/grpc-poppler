@@ -47,8 +47,9 @@ dictionary's handler, revision, key length and raw permissions, and each
 outline item's target (a page destination, explicit or named, or a URI).
 `Render` answers in the `pixel_format` the request asks for (BGR8 when it
 names none; the four-byte layouts are opaque, and GRAY8 is splash's own gray
-rendering, so antialiased edges can differ by a few levels from a converted
-BGR8). It honours `background` (the page's paper, laid over white when it is
+rendering, which differs from a converted BGR8 by a few levels at antialiased
+edges and by more in CMYK colours and blended areas). The padding at the end
+of a row is zero. It honours `background` (the page's paper, laid over white when it is
 not opaque) and `omit_annotations`; the cpp renderer always draws
 annotations, so a page without them is drawn through the core API with the
 same splash set-up (`src/poppler_render.cpp`). The poppler build installs
@@ -131,7 +132,8 @@ verdict comes from poppler's core error code for the same bytes
 The header need not be at byte 0: poppler counts the file's offsets from it.
 
 `load_detail` carries poppler's error code and its message, and the request's
-`doc_id` when it has one. poppler itself
+`doc_id` when it has one (a `ParseStream` whose bytes do not match the hash
+in its open message answers `HASH_MISMATCH` without it). poppler itself
 opens a document whose Standard handler dictionary it cannot use as if it
 were not encrypted, and would hand out the encrypted strings and streams as
 they are; this service answers `UNSUPPORTED_ENCRYPTION` instead.

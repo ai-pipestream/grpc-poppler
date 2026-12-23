@@ -3,6 +3,7 @@
 #include "poppler_render.h"
 
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <utility>
 
@@ -69,9 +70,10 @@ uint32_t PaperFor(uint32_t paper, pdfv1::PixelFormat format) {
 }
 
 // Copies what splash drew into the raster, red first where the layout asks
-// for it. splash leaves the fourth byte of a pixel at the paper's value
-// where it only cleared the page to a gray paper, and the page is opaque,
-// so alpha is set here.
+// for it. The page is opaque, so alpha is set here, whatever splash has in
+// the fourth byte. The padding behind each row is set to zero: on coloured
+// paper splash writes the pixels only, and leaves there what the memory held
+// before.
 void FillRaster(const char* pixels, uint32_t width, uint32_t height,
                 uint32_t stride, int page_index, double dpi,
                 const RasterLayout& layout, pdfv1::PageRaster* raster) {
@@ -86,8 +88,14 @@ void FillRaster(const char* pixels, uint32_t width, uint32_t height,
   const bool red_first = layout.format == pdfv1::PIXEL_FORMAT_RGB8 ||
                          layout.format == pdfv1::PIXEL_FORMAT_RGBA8;
   const bool alpha = layout.bytes_per_pixel == 4;
-  if (!red_first && !alpha) return;
+  const size_t row = static_cast<size_t>(width) * layout.bytes_per_pixel;
   char* const out = raster->mutable_pixels()->data();
+  if (row < stride) {
+    for (uint32_t y = 0; y < height; ++y) {
+      std::memset(out + static_cast<size_t>(stride) * y + row, 0, stride - row);
+    }
+  }
+  if (!red_first && !alpha) return;
   for (uint32_t y = 0; y < height; ++y) {
     char* pixel = out + static_cast<size_t>(stride) * y;
     for (uint32_t x = 0; x < width; ++x, pixel += layout.bytes_per_pixel) {

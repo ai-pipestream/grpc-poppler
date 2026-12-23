@@ -106,12 +106,13 @@ struct Paper {
 
 pdfv1::PageRaster Render(Running& running, const std::string& data,
                          pdfv1::PixelFormat format, const Paper& paper,
-                         bool omit_annotations, grpc::Status* status) {
+                         bool omit_annotations, grpc::Status* status,
+                         double dpi = 72.0) {
   grpc::ClientContext ctx;
   SetDeadline(&ctx);
   pdfv1::RenderRequest request;
   request.mutable_document()->set_data(data);
-  request.set_dpi(72.0);
+  request.set_dpi(dpi);
   request.set_pixel_format(format);
   request.set_omit_annotations(omit_annotations);
   request.mutable_background()->set_red(paper.red);
@@ -258,6 +259,35 @@ void CheckFormats(Running& running, const std::string& rich, const Paper& paper,
   Check(ink, name + " shows the page");
 }
 
+// Rows are padded to four bytes, and what is in the padding goes to the
+// client: it must not be what the memory held before.
+void CheckPadding(Running& running, const std::string& rich, double dpi,
+                  bool omit_annotations) {
+  // splash clears a page to coloured paper pixel by pixel.
+  const Paper paper{0.9, 0.5, 0.1};
+  for (const auto& [format, bytes] :
+       {std::pair{pdfv1::PIXEL_FORMAT_GRAY8, 1u},
+        std::pair{pdfv1::PIXEL_FORMAT_BGR8, 3u},
+        std::pair{pdfv1::PIXEL_FORMAT_RGB8, 3u}}) {
+    grpc::Status status;
+    const pdfv1::PageRaster raster =
+        Render(running, rich, format, paper, omit_annotations, &status, dpi);
+    const std::string name =
+        pdfv1::PixelFormat_Name(format) + " at " + std::to_string(dpi) + " dpi";
+    Check(status.ok() && raster.stride_bytes() > raster.width_px() * bytes,
+          name + " has padded rows");
+    size_t dirty = 0;
+    for (uint32_t y = 0; y < raster.height_px(); ++y) {
+      for (uint32_t at = raster.width_px() * bytes; at < raster.stride_bytes();
+           ++at) {
+        dirty += Byte(raster, 0, y, 1, at) != 0;
+      }
+    }
+    Check(dirty == 0, name + " has " + std::to_string(dirty) +
+                          " padding bytes that are not zero");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -278,6 +308,12 @@ int main(int argc, char** argv) {
          {Paper{1.0, 1.0, 1.0}, Paper{0.5, 0.5, 0.5}, Paper{0.9, 0.5, 0.1}}) {
       CheckFormats(running, rich, paper, omit_annotations);
     }
+  }
+
+  // 72.15 dpi makes the page 613 pixels wide, which no layout but the
+  // four-byte ones fills a row with.
+  for (const bool omit_annotations : {false, true}) {
+    CheckPadding(running, rich, 72.15, omit_annotations);
   }
 
   // A request that names no layout still gets BGR8.
