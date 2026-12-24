@@ -4,6 +4,8 @@
 
 #include <utility>
 
+#include <poppler/cpp/poppler-toc.h>
+
 #include "poppler_load.h"
 #include "sha256.h"
 
@@ -24,6 +26,16 @@ std::unique_ptr<poppler::document> OpenDocument(
   return std::unique_ptr<poppler::document>(
       poppler::document::load_from_raw_data(data.data(), data.size(), password,
                                             password));
+}
+
+DocumentOverview ReadOverview(const poppler::document& document) {
+  DocumentOverview overview;
+  overview.page_count = document.pages();
+  const std::unique_ptr<poppler::toc> toc(document.create_toc());
+  overview.has_outline = toc != nullptr && toc->root() != nullptr &&
+                         !toc->root()->children().empty();
+  overview.has_attachments = document.has_embedded_files();
+  return overview;
 }
 
 bool XrefRebuiltAtLoad(const std::string& bytes, const std::string& sha256_hex,
@@ -50,11 +62,12 @@ bool PreparePages(const std::string& bytes, const std::string& sha256_hex,
                   pdfv1::ParseHeader* header,
                   std::vector<std::unique_ptr<poppler::page>>* pages,
                   std::vector<pdfv1::ParseWarning>* warnings) {
-  const bool keep = !sha256_hex.empty() && inventories.enabled();
   const bool none = span.begin == span.end;
   const bool every = span.begin == 0 && span.end == page_count;
+  const bool part = !(none || every);
+  const bool keep = inventories.enabled() && (part || !sha256_hex.empty());
   const InventoryCache::Key key{
-      sha256_hex, bytes.size(), page_count,
+      keep && sha256_hex.empty() ? Sha256Hex(bytes) : sha256_hex, bytes.size(), page_count,
       request.has_password() ? Sha256Hex(request.password()) : ""};
   std::shared_ptr<const KnownDocument> known =
       keep ? inventories.Lookup(key) : nullptr;
@@ -74,7 +87,7 @@ bool PreparePages(const std::string& bytes, const std::string& sha256_hex,
     if (known != nullptr) {
       found->rebuilt = known->rebuilt;
       settled = !known->load_all;
-    } else if (keep || !(none || every)) {
+    } else if (keep || part) {
       const XrefFacts facts =
           ReadXrefFacts(bytes, DocumentPassword(request), true);
       found->rebuilt = facts.rebuilt;
@@ -94,6 +107,7 @@ bool PreparePages(const std::string& bytes, const std::string& sha256_hex,
       std::unique_ptr<poppler::document> own =
           OpenDocument(bytes, request);
       if (own == nullptr || own->is_locked()) return false;
+      ReadOverview(*own);
       std::vector<pdfv1::ParseWarning> said_again;
       own_errors.Take(std::nullopt, std::nullopt, &said_again);
       std::vector<std::unique_ptr<poppler::page>> own_pages;

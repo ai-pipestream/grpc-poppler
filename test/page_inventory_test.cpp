@@ -23,6 +23,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include "document_pages.h"
 #include "inventory_cache.h"
 #include "page_inventory.h"
 #include "poppler_load.h"
@@ -347,6 +348,37 @@ std::string MovedEntry() {
   return file.out;
 }
 
+// The catalog names an object that is not there, as the entry given. poppler
+// looks for it when it reads the outline or the attachments, before any page,
+// and rebuilds the table, by a scan that also finds what the table leaves
+// out: a content stream of page 2 that draws "Leftover", and a page 5 of
+// another size.
+std::string DanglingCatalog(const std::string& entry) {
+  constexpr int kPages = 8;
+  std::vector<std::string> objects = Objects(kPages);
+  objects[0] = "<< /Type /Catalog /Pages 2 0 R " + entry + " >>";
+  File file("dangling " + entry);
+  file.AddAll(objects);
+  const std::map<int, size_t> entries = file.offsets;
+  file.Add(ContentObject(2), Content("Leftover"));
+  std::string page = objects[static_cast<size_t>(PageObject(5)) - 1];
+  page.replace(page.find("612 792"), 7, "300 400");
+  file.Add(PageObject(5), page);
+  file.EndWithTable(entries, 60);
+  return file.out;
+}
+
+// The entry of the page tree's root is off, so counting the pages, the first
+// read of all, rebuilds the table. The rest is sound.
+std::string MisplacedPageTree() {
+  File file("misplaced page tree");
+  file.AddAll(Objects(8));
+  std::map<int, size_t> entries = file.offsets;
+  entries[2] += 9;
+  file.EndWithTable(entries, PageObject(8));
+  return file.out;
+}
+
 struct Running {
   explicit Running(InventoryCache::Limits inventories = {})
       : service({8, 1u << 30}, grpc_poppler::ResourceLimits(), inventories) {
@@ -499,11 +531,11 @@ void CheckPageByPage(Running& running) {
   Check(header.page_loads == 0 && header.Header().pages_size() == kPages,
         "the inventory alone loads no page once it is known");
 
-  // Without a hash there is nothing to remember the document by.
-  for (int i = 0; i < 2; ++i) {
-    Check(Parse(running, Request(pdf, std::pair{0u, 1u}, kTextAndFonts))
-                  .page_loads == kPages + 1,
-          "a document sent without a hash is read every time");
+  const std::string unnamed = MakePdf(kPages, "without a hash");
+  for (const uint64_t want : {kPages + 1, 1}) {
+    Check(Parse(running, Request(unnamed, std::pair{0u, 1u}, kTextAndFonts))
+                  .page_loads == want,
+          "a document sent without a hash is known by its bytes");
   }
 }
 
@@ -660,6 +692,32 @@ void CheckUnsettled(Running& running, const std::string& name,
   Check(answer.page_loads == pages, name + ": read in full each time");
   Check(answer.Text() == page_two,
         name + ": page 2 reads " + page_two + "got " + answer.Text());
+  Check(Parse(running,
+              ByHash(Request(pdf, std::nullopt, {pdfv1::PDF_FAMILY_OUTLINE}),
+                     false))
+                .page_loads == 0,
+        name + ": no page is loaded for a request that reads none");
+}
+
+// The warning that the table was rebuilt to open the document comes on every
+// call and before the others, kept or not.
+void CheckRebuiltWarning(Running& running) {
+  std::string pdf = MakePdf(9, "startxref", {5, std::nullopt});
+  const size_t at = pdf.rfind("startxref\n") + 10;
+  pdf.replace(at, pdf.find('\n', at) - at, "7");
+  Running small({8, 8});
+  for (Running* server : {&running, &small}) {
+    for (const bool first : {true, false, false}) {
+      const Answer answer = Parse(
+          *server, ByHash(Request(pdf, std::pair{0u, 1u}, kTextAndFonts), first));
+      int named = 0;
+      for (const auto& warning : answer.Trailer().warnings()) {
+        named += warning.message() == grpc_poppler::kXrefRebuiltWarning;
+      }
+      Check(named == 1, "a table rebuilt at the open is reported once per call");
+    }
+  }
+  small.server->Shutdown();
 }
 
 // Most updated documents are sound, and theirs is remembered.
@@ -898,6 +956,15 @@ int main(int argc, char** argv) {
   CheckSameAnswers(running, "a font glued to %%EOF", GluedFont(), "");
   CheckSameAnswers(running, "a stuck stream", StuckStream(), "");
   CheckSameAnswers(running, "a moved entry", MovedEntry(), "");
+  CheckUnsettled(running, "an outline that is not there",
+                 DanglingCatalog("/Outlines 40 0 R"), "Leftover ");
+  CheckUnsettled(running, "an outline past the table",
+                 DanglingCatalog("/Outlines 99 0 R"), "Leftover ");
+  CheckUnsettled(running, "attachments that are not there",
+                 DanglingCatalog("/Names << /EmbeddedFiles 40 0 R >>"),
+                 "Leftover ");
+  CheckSameAnswers(running, "a misplaced page tree", MisplacedPageTree(), "");
+  CheckRebuiltWarning(running);
   CheckLooks(running);
   CheckSoundUpdate(running);
   CheckNoPageTree(running);

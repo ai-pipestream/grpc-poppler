@@ -321,11 +321,8 @@ void FillCapabilities(const LoadedDocument& loaded,
     if (!loaded.detail.empty()) caps->set_load_detail(loaded.detail);
     return;
   }
-  caps->set_page_count(static_cast<uint32_t>(loaded.doc->pages()));
-  std::unique_ptr<poppler::toc> toc(loaded.doc->create_toc());
-  const bool has_outline = toc != nullptr && toc->root() != nullptr &&
-                           !toc->root()->children().empty();
-  const bool has_attachments = loaded.doc->has_embedded_files();
+  const DocumentOverview overview = ReadOverview(*loaded.doc);
+  caps->set_page_count(static_cast<uint32_t>(overview.page_count));
   const bool encrypted = loaded.doc->is_encrypted();
   for (int f = pdfv1::PdfFamily_MIN + 1; f <= pdfv1::PdfFamily_MAX; ++f) {
     if (!pdfv1::PdfFamily_IsValid(f)) continue;
@@ -337,8 +334,10 @@ void FillCapabilities(const LoadedDocument& loaded,
       verdict->set_detail(UnsupportedDetail(family));
       continue;
     }
-    bool absent = (family == pdfv1::PDF_FAMILY_OUTLINE && !has_outline) ||
-                  (family == pdfv1::PDF_FAMILY_ATTACHMENTS && !has_attachments) ||
+    bool absent = (family == pdfv1::PDF_FAMILY_OUTLINE &&
+                   !overview.has_outline) ||
+                  (family == pdfv1::PDF_FAMILY_ATTACHMENTS &&
+                   !overview.has_attachments) ||
                   (family == pdfv1::PDF_FAMILY_ENCRYPTION_INFO && !encrypted);
     verdict->set_support(absent ? pdfv1::FAMILY_SUPPORT_ABSENT_IN_DOCUMENT
                                 : pdfv1::FAMILY_SUPPORT_SUPPORTED);

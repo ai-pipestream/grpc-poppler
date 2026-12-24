@@ -80,11 +80,12 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
   pages for the header and loads those a `Parse` reads. poppler rebuilds an
   open document's table, or reads older sections of it, on demand and mostly
   in silence, so what a page says can depend on what was read before. The
-  rule that keeps one answer per request: its pages are read from a newly
-  opened document in which either only they were loaded, or every page was
-  (`KnownDocument::load_all`: the table is not settled, see `XrefFacts` in
+  rule that keeps one answer per request: its pages are read from a document
+  of which only `ReadOverview` was read before (the page count, the outline
+  and the attachments, for the capabilities), and in which either only they
+  were loaded, or every page was (`KnownDocument::load_all`: the table is not settled, see `XrefFacts` in
   `src/poppler_load.h`, or poppler said something while loading). Never read
-  them from a document that anything else was read from first, and never let
+  them from a document that anything more was read from first, and never let
   the answer depend on whether the document is known;
   `test/page_inventory_test.cpp` compares the two for every fixture and for
   documents made to differ. The font table follows the page range.

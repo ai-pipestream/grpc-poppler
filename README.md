@@ -116,14 +116,14 @@ What the pages of a document measure is remembered the same way, with what
 poppler said while it loaded them. The `Parse` header lists every page
 whatever the range, so the first `Parse` of a document loads all its pages;
 the next ones for the same hash load only the pages they ask for. This holds
-for `ParseStream` too. A document sent without a hash is read in full on
-every call.
+for `ParseStream` too, and for a document sent without a hash when a call asks
+for part of its pages: its bytes are hashed to know it by.
 
 poppler repairs an open document as it is read, mostly without a word, so in
 a damaged one what a page says can depend on the pages loaded before it. A
 request has one answer all the same, whatever was asked for before it: its
-pages are read from a newly opened document in which either only they were
-loaded or, where the others can matter, every page was. The others can matter
+pages are read from a newly opened document, always after the same first reads
+(page count, outline, attachments), in which either only they were loaded or, where the others can matter, every page was. The others can matter
 when
 
 - poppler had anything to say while it loaded the pages, or

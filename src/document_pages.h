@@ -36,6 +36,17 @@ std::unique_ptr<poppler::document> OpenDocument(
     const std::string& data,
     const ai::protomolt::parse::pdf::v1::PdfDocument& request);
 
+// What the capabilities say of a document that opened.
+struct DocumentOverview {
+  int page_count = 0;
+  bool has_outline = false;
+  bool has_attachments = false;
+};
+
+// Reads it from the document. Each part can make poppler repair the document,
+// so these are the first reads of every document pages are read from.
+DocumentOverview ReadOverview(const poppler::document& document);
+
 // Whether poppler rebuilt the cross-reference table to open a document
 // that loaded (src/poppler_load.h). poppler says nothing of it through its
 // error callback, so a repaired document would pass for a sound one. The
@@ -52,12 +63,15 @@ bool XrefRebuiltAtLoad(
 //
 // poppler repairs an open document as it goes, and what it finds can depend
 // on what was read before. So that a request has one answer, whatever was
-// asked for earlier, its pages are always read from the same state: a newly
-// opened document in which either the pages of span were loaded and no others,
-// or every page was, for a document where the others can matter. The first
-// call for a document finds out which (src/inventory_cache.h) from documents
-// of its own. It puts the one it has loaded every page of in *document when
-// that is the one to read. False when poppler does not open the bytes again.
+// asked for earlier, its pages are always read from the same state: a document
+// of which only ReadOverview was read, and in which then either the pages of
+// span were loaded and no others, or every page was, for a document where the
+// others can matter. *document comes in that state. The first call for a
+// document finds out which of the two it is (src/inventory_cache.h) from
+// documents of its own. It puts the one it has loaded every page of in
+// *document when that is the one to read. False when poppler does not open
+// the bytes again. Bytes without a hash are hashed for a part of the pages:
+// that is quicker than finding out again.
 bool PreparePages(
     const std::string& bytes, const std::string& sha256_hex,
     const ai::protomolt::parse::pdf::v1::PdfDocument& request, int page_count,
