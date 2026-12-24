@@ -160,6 +160,7 @@ set(GRPC_POPPLER_SOURCES
   src/parse_stream_session.cpp
   src/poppler_service_impl.cpp
   src/page_inventory.cpp
+  src/document_pages.cpp
   src/poppler_forms.cpp
   src/poppler_attachments.cpp
   src/poppler_errors.cpp

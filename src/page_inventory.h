@@ -21,9 +21,7 @@ struct PageSpan {
   int end = 0;
 };
 
-// The page inventory of one document as the Parse header lists it. Holds no
-// poppler object, so it can outlive the document it was read from
-// (src/inventory_cache.h).
+// The page inventory of one document as the Parse header lists it.
 using PageList =
     google::protobuf::RepeatedPtrField<ai::protomolt::parse::pdf::v1::PageInfo>;
 
@@ -32,9 +30,9 @@ using PageList =
 // into [0, 360); poppler draws any other value upright, so it reports 0.
 int RotationDegrees(const poppler::page& page);
 
-// Loads the page_count pages of the document and describes them. The pages of span are
-// kept in loaded (index 0 is span.begin; null when poppler cannot load it),
-// the others are freed as soon as they are described. warnings gets the pages
+// Loads the page_count pages of the document and describes them. The pages
+// of span are kept in loaded (index 0 is span.begin; null when poppler cannot
+// load it), the others are freed at once. warnings gets the pages
 // the document counts but poppler cannot load, and what poppler reported
 // while it loaded each page.
 PageList ReadPageInventory(
@@ -43,7 +41,7 @@ PageList ReadPageInventory(
     std::vector<std::unique_ptr<poppler::page>>* loaded,
     std::vector<ai::protomolt::parse::pdf::v1::ParseWarning>* warnings);
 
-// Loads the pages of span alone, for a document whose inventory is known.
+// Loads the pages of span alone.
 std::vector<std::unique_ptr<poppler::page>> LoadPages(
     const poppler::document& document, PageSpan span,
     PopplerErrorScope& errors,

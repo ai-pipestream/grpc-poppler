@@ -11,8 +11,6 @@
 #include <string>
 #include <unordered_map>
 
-#include "poppler_load.h"
-
 namespace grpc_poppler {
 
 // In-memory content-addressed document cache backing the PdfDocument.sha256
@@ -54,26 +52,26 @@ class DocumentCache {
     return it->second.bytes;
   }
 
-  // What is known of the cached document's cross-reference table
-  // (src/poppler_load.h), once a request has found out; nullopt
+  // Whether poppler rebuilt the cross-reference table to open the cached
+  // document (src/poppler_load.h), once a request has found out; nullopt
   // while nobody has, or when the bytes are not cached. The answer lives
   // and dies with the bytes, so a document addressed by hash is opened a
   // second time once, not on every call. Neither call refreshes the LRU
   // position: the request that asks has just looked the bytes up.
-  std::optional<XrefFacts> Xref(const std::string& sha256_hex) {
+  std::optional<bool> XrefRebuilt(const std::string& sha256_hex) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = entries_.find(sha256_hex);
     if (it == entries_.end()) return std::nullopt;
-    return it->second.xref;
+    return it->second.xref_rebuilt;
   }
 
   // Records the answer for cached bytes; a hash whose bytes are not cached
   // (never stored, or evicted since) records nothing.
-  void RecordXref(const std::string& sha256_hex, XrefFacts facts) {
+  void RecordXrefRebuilt(const std::string& sha256_hex, bool rebuilt) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = entries_.find(sha256_hex);
     if (it == entries_.end()) return;
-    it->second.xref = facts;
+    it->second.xref_rebuilt = rebuilt;
   }
 
   // Caches bytes under their verified hash. A document larger than the byte
@@ -104,7 +102,7 @@ class DocumentCache {
   struct Entry {
     std::shared_ptr<const std::string> bytes;
     std::list<std::string>::iterator lru_it;
-    std::optional<XrefFacts> xref;
+    std::optional<bool> xref_rebuilt;
   };
 
   const Limits limits_;

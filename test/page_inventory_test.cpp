@@ -2,8 +2,8 @@
 
 // Reading a document page by page: the pages are loaded and described once
 // per document and not on every Parse, a range's font table holds that
-// range's fonts, and an answer from the cached inventory is the answer a
-// fresh read gives, damaged documents included.
+// range's fonts, and the answer to a request does not depend on what was
+// asked for before it, damaged documents included.
 
 #include <algorithm>
 #include <array>
@@ -25,13 +25,16 @@
 
 #include "inventory_cache.h"
 #include "page_inventory.h"
+#include "poppler_load.h"
 #include "poppler_service_impl.h"
 #include "sha256.h"
 
 namespace pdfv1 = ai::protomolt::parse::pdf::v1;
 using grpc_poppler::InventoryCache;
+using grpc_poppler::KnownDocument;
 using grpc_poppler::PageList;
 using grpc_poppler::PageLoads;
+using grpc_poppler::TableLooks;
 
 namespace {
 
@@ -256,6 +259,94 @@ std::string StrayAnnotation() {
   return file.out;
 }
 
+// Three revisions. The second starts right after the first one's "%%EOF",
+// with object 22, a font of page 2. Page 2 also names an object that is not
+// there, so poppler rebuilds the table when it reads that page's text, by a
+// scan that does not see an object glued to the word before it. Page 2 then
+// has its font only if the older sections were not read before. Every number
+// is listed, so the table itself is settled.
+std::string GluedFont() {
+  constexpr int kPages = 8;
+  const int font = PageObject(kPages);
+  std::vector<std::string> objects = Objects(kPages);
+  File file("glued font");
+  file.AddAll(objects);
+  const size_t first = file.EndWithTable(file.offsets, font);
+  file.out.pop_back();
+  objects[static_cast<size_t>(PageObject(2)) - 1] =
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << "
+      "/Font << /F0 999 0 R /F1 " +
+      std::to_string(font) + " 0 R >> >> /Contents " +
+      std::to_string(ContentObject(2)) + " 0 R >>";
+  file.offsets.clear();
+  file.Add(font, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>");
+  file.Add(PageObject(2), objects[static_cast<size_t>(PageObject(2)) - 1]);
+  const size_t second = file.EndWithTable(file.offsets, font + 1, first);
+  file.offsets.clear();
+  for (int number = 1; number <= ContentObject(2); ++number) {
+    file.Add(number, objects[static_cast<size_t>(number) - 1]);
+  }
+  file.EndWithTable(file.offsets, font + 1, second);
+  return file.out;
+}
+
+// A stream whose /Length is -1 stays marked as being read, without a word,
+// once anything has asked for it: page 5 does so when it is loaded. Page 0
+// draws from the same stream, and the catalog names it as the metadata.
+std::string StuckStream() {
+  constexpr int kPages = 8;
+  const int stream = PageObject(kPages);
+  std::vector<std::string> objects = Objects(kPages);
+  const std::string reference = std::to_string(stream) + " 0 R";
+  objects[0] = "<< /Type /Catalog /Pages 2 0 R /Metadata " + reference + " >>";
+  objects[static_cast<size_t>(PageObject(0)) - 1] = Page(0, stream);
+  objects[static_cast<size_t>(PageObject(5)) - 1] =
+      Page(5, ContentObject(5), "/PieceInfo " + reference);
+  objects.push_back("<< /Length -1 >>\nstream\n\nendstream");
+  File file("stuck stream");
+  file.AddAll(objects);
+  file.EndWithTable(file.offsets, stream + 1);
+  return file.out;
+}
+
+// The newer section starts at 1 and holds the free entry of object 0, which
+// poppler forgives by moving it: object 1, page 0's content, is then free
+// until the older section is read, which takes page 5. A second copy of the
+// content draws "Leftover".
+std::string MovedEntry() {
+  constexpr int kPages = 8;
+  std::vector<std::string> objects = Objects(kPages);
+  const int catalog = PageObject(kPages);
+  objects.push_back(objects[0]);
+  objects[0] = Content("Page0");
+  objects[static_cast<size_t>(PageObject(0)) - 1] = Page(0, 1);
+  File file("moved entry");
+  file.AddAll(objects);
+  const std::string root = "/Size " + std::to_string(catalog + 1) + " /Root " +
+                           std::to_string(catalog) + " 0 R";
+  const auto table = [&file](const std::map<int, size_t>& entries) {
+    std::string out;
+    for (const auto& [number, offset] : entries) {
+      std::array<char, 32> line{};
+      std::snprintf(line.data(), line.size(), "%010zu 00000 n \n", offset);
+      out += std::to_string(number) + " 1\n" + line.data();
+    }
+    return out;
+  };
+  const size_t first = file.out.size();
+  file.out += "xref\n0 1\n0000000000 65535 f \n" + table(file.offsets) +
+              "trailer\n<< " + root + " >>\n";
+  std::map<int, size_t> listed = file.offsets;
+  listed.erase(1);
+  listed.erase(PageObject(5));
+  file.Add(1, Content("Leftover"));
+  const size_t second = file.out.size();
+  file.out += "xref\n1 1\n0000000000 65535 f \n" + table(listed) +
+              "trailer\n<< " + root + " /Prev " + std::to_string(first) +
+              " >>\nstartxref\n" + std::to_string(second) + "\n%%EOF\n";
+  return file.out;
+}
+
 struct Running {
   explicit Running(InventoryCache::Limits inventories = {})
       : service({8, 1u << 30}, grpc_poppler::ResourceLimits(), inventories) {
@@ -368,7 +459,8 @@ void CheckPageByPage(Running& running) {
     const Answer answer = Parse(
         running,
         ByHash(Request(pdf, std::pair{i, i + 1}, kTextAndFonts), i == 0));
-    const uint64_t want = i == 0 ? kPages : 1;
+    // The first call loads every page to describe it, and its own to read it.
+    const uint64_t want = i == 0 ? kPages + 1 : 1;
     Check(answer.page_loads == want,
           page + " loads " + std::to_string(want) + " page(s), not " +
               std::to_string(answer.page_loads));
@@ -410,7 +502,7 @@ void CheckPageByPage(Running& running) {
   // Without a hash there is nothing to remember the document by.
   for (int i = 0; i < 2; ++i) {
     Check(Parse(running, Request(pdf, std::pair{0u, 1u}, kTextAndFonts))
-                  .page_loads == kPages,
+                  .page_loads == kPages + 1,
           "a document sent without a hash is read every time");
   }
 }
@@ -430,6 +522,7 @@ void CheckStream(Running& running) {
   message.mutable_chunk()->set_data(pdf);
   message.mutable_chunk()->set_last(true);
   uint64_t loads = PageLoads();
+  const uint64_t looks = TableLooks();
   Check(stream->Write(message), "stream takes the upload");
   for (uint32_t id = 0; id < 4; ++id) {
     std::string text;
@@ -441,7 +534,7 @@ void CheckStream(Running& running) {
     }
     Check(response.request_id() == id && text == "Page" + std::to_string(id),
           "request " + std::to_string(id) + " gives its page, got " + text);
-    const uint64_t want = id == 0 ? kPages : 1;
+    const uint64_t want = id == 0 ? kPages + 1 : 1;
     Check(PageLoads() - loads == want,
           "request " + std::to_string(id) + " of a stream loads " +
               std::to_string(want) + " page(s), not " +
@@ -459,6 +552,8 @@ void CheckStream(Running& running) {
   while (stream->Read(&rest)) {
   }
   Check(stream->Finish().ok(), "stream ends OK");
+  Check(TableLooks() - looks == 1,
+        "the table of an upload without a hash is looked at once");
 }
 
 // A document's answers must not depend on whether its inventory was known:
@@ -471,7 +566,11 @@ void CheckSameAnswers(Running& running, const std::string& name,
       {pdfv1::PDF_FAMILY_TEXT_CELLS},
       {pdfv1::PDF_FAMILY_FONTS},
       {pdfv1::PDF_FAMILY_FORM_FIELDS},
-      {pdfv1::PDF_FAMILY_PAGE_INVENTORY}};
+      {pdfv1::PDF_FAMILY_PAGE_INVENTORY},
+      {pdfv1::PDF_FAMILY_DOC_METADATA},
+      {pdfv1::PDF_FAMILY_OUTLINE},
+      {pdfv1::PDF_FAMILY_ATTACHMENTS},
+      {pdfv1::PDF_FAMILY_ENCRYPTION_INFO}};
   for (const std::vector<pdfv1::PdfFamily>& families : wanted) {
     for (const Range& range : std::vector<Range>{
              std::nullopt, std::pair{0u, 1u}, std::pair{1u, 2u},
@@ -485,6 +584,12 @@ void CheckSameAnswers(Running& running, const std::string& name,
                                     : "") +
           (families.empty() ? "" : " " + pdfv1::PdfFamily_Name(families[0]));
       const std::string fresh = Parse(running, request).Printed();
+      {
+        Running first;
+        Check(Parse(first, ByHash(request, true)).Printed() == fresh,
+              where + " is answered differently by hash");
+        first.server->Shutdown();
+      }
       Parse(running, ByHash(request, true));
       const std::string known =
           Parse(running, ByHash(request, false)).Printed();
@@ -616,23 +721,72 @@ void CheckNoPageTree(Running& running) {
   CheckSameAnswers(running, "no page tree", file.out, "");
 }
 
-std::shared_ptr<const PageList> Inventory(int pages) {
-  auto inventory = std::make_shared<PageList>();
-  for (int i = 0; i < pages; ++i) inventory->Add();
-  return inventory;
+// The look at the table can cost a scan of the file, so it is made once for
+// a document that is kept, and not where it cannot matter.
+void CheckLooks(Running& running) {
+  const auto looks_of = [](const auto& work) {
+    const uint64_t before = TableLooks();
+    work();
+    return TableLooks() - before;
+  };
+  const std::string unsettled = UnlistedPage(9);
+  Check(looks_of([&] {
+          for (const bool first : {true, false, false}) {
+            Parse(running,
+                  ByHash(Request(unsettled, std::pair{0u, 1u}), first));
+          }
+        }) == 1,
+        "the table of a document read in full each time is looked at once");
+  Running small({8, 8});
+  Check(looks_of([&] {
+          for (const bool first : {true, false, false}) {
+            const Answer answer = Parse(
+                small, ByHash(Request(unsettled, std::pair{2u, 3u}), first));
+            Check(answer.Text() == "Leftover " &&
+                      answer.Header().pages_size() == 9,
+                  "a document with too many pages to keep is answered in full");
+          }
+        }) == 1,
+        "so is that of a document with more pages than are kept");
+  small.server->Shutdown();
+  const std::string pdf = MakePdf(9, "looks");
+  Check(looks_of([&] { Parse(running, Request(pdf, std::nullopt)); }) == 0,
+        "no look for a whole document without a hash");
+  Check(looks_of([&] {
+          pdfv1::RenderRequest render;
+          render.mutable_document()->set_data(pdf);
+          render.mutable_document()->set_sha256(grpc_poppler::Sha256Hex(pdf));
+          render.set_dpi(72);
+          render.mutable_pages()->set_end(1);
+          grpc::ClientContext ctx;
+          auto reader = running.stub->Render(&ctx, render);
+          pdfv1::RenderResponse image;
+          while (reader->Read(&image)) {
+          }
+          Check(reader->Finish().ok(), "Render ends OK");
+        }) == 0,
+        "no look for Render");
+}
+
+std::shared_ptr<const KnownDocument> Inventory(int pages, int warnings = 0) {
+  auto known = std::make_shared<KnownDocument>();
+  known->load_all = true;
+  for (int i = 0; i < pages; ++i) known->pages.Add();
+  known->warnings.resize(static_cast<size_t>(warnings));
+  return known;
 }
 
 void CheckCacheBounds() {
-  const InventoryCache::Key a{"a", 1, 4};
-  const InventoryCache::Key b{"b", 1, 4};
-  const InventoryCache::Key c{"c", 1, 1};
+  const InventoryCache::Key a{"a", 1, 4, ""};
+  const InventoryCache::Key b{"b", 1, 4, ""};
+  const InventoryCache::Key c{"c", 1, 1, ""};
   InventoryCache two({2, 100});
   two.Insert(a, Inventory(4));
   two.Insert(b, Inventory(4));
   Check(two.Lookup(a) != nullptr && two.Lookup(b) != nullptr,
         "two inventories fit");
-  Check(two.Lookup({"a", 2, 4}) == nullptr &&
-            two.Lookup({"a", 1, 5}) == nullptr,
+  Check(two.Lookup({"a", 2, 4, ""}) == nullptr &&
+            two.Lookup({"a", 1, 5, ""}) == nullptr,
         "another size or page count under the same hash is a miss");
   Check(two.Lookup({"a", 1, 4, "password"}) == nullptr,
         "so is another password");
@@ -653,23 +807,34 @@ void CheckCacheBounds() {
   Check(ten.Lookup(a) == nullptr && ten.Lookup(b) != nullptr &&
             ten.Lookup(c) != nullptr,
         "past the total of pages the one unused longest goes");
-  ten.Insert(a, Inventory(11));
-  Check(ten.Lookup(a) == nullptr && ten.Lookup(b) != nullptr,
-        "one past the total alone is not kept and evicts nothing");
+  ten.Insert(a, Inventory(10, 1));
+  const std::shared_ptr<const KnownDocument> large = ten.Lookup(a);
+  Check(large != nullptr && !large->listed && large->load_all &&
+            large->pages.empty() && large->warnings.empty() &&
+            ten.Lookup(b) != nullptr && ten.Lookup(c) != nullptr,
+        "of one past the total alone the flags are kept, and it evicts nothing");
   for (int i = 0; i < 20; ++i) ten.Insert(b, Inventory(4));
   Check(ten.Lookup(b) != nullptr && ten.Lookup(c) != nullptr,
         "the same document again is counted once");
+  InventoryCache::Key other = b;
+  other.password_sha256_hex = "password";
+  ten.Insert(other, Inventory(2, 1));
+  Check(ten.Lookup(b) != nullptr && ten.Lookup(other) != nullptr,
+        "a document is kept for each password");
+  ten.Insert(other, Inventory(2, 2));
+  Check(ten.Lookup(c) == nullptr && ten.Lookup(other) != nullptr,
+        "warnings count as pages");
   InventoryCache off({0, 10});
   off.Insert(a, Inventory(1));
   Check(off.Lookup(a) == nullptr, "a limit of 0 documents keeps nothing");
   InventoryCache none({8, 0});
-  none.Insert({"empty", 1, 0}, Inventory(0));
-  Check(none.Lookup({"empty", 1, 0}) == nullptr,
+  none.Insert({"empty", 1, 0, ""}, Inventory(0));
+  Check(none.Lookup({"empty", 1, 0, ""}) == nullptr,
         "a limit of 0 pages keeps not even an empty inventory");
 }
 
 void CheckLimitsFromEnv() {
-  Check(InventoryCache::LimitsFromEnv().max_documents == 8 &&
+  Check(InventoryCache::LimitsFromEnv().max_documents == 1024 &&
             InventoryCache::LimitsFromEnv().max_pages == 100'000,
         "the limits have the defaults the README gives");
   setenv("GRPC_POPPLER_INVENTORY_MAX_DOCUMENTS", "3", 1);
@@ -730,6 +895,10 @@ int main(int argc, char** argv) {
   CheckUnsettled(running, "a short update, tables", ShortUpdate(false),
                  "Moved ");
   CheckUnsettled(running, "a stray annotation", StrayAnnotation(), "Page2 ");
+  CheckSameAnswers(running, "a font glued to %%EOF", GluedFont(), "");
+  CheckSameAnswers(running, "a stuck stream", StuckStream(), "");
+  CheckSameAnswers(running, "a moved entry", MovedEntry(), "");
+  CheckLooks(running);
   CheckSoundUpdate(running);
   CheckNoPageTree(running);
   {
@@ -738,7 +907,7 @@ int main(int argc, char** argv) {
     const std::string pdf = MakePdf(9, "off");
     for (const bool first : {true, false}) {
       Check(Parse(off, ByHash(Request(pdf, std::pair{0u, 1u}), first))
-                    .page_loads == 9,
+                    .page_loads == 10,
             "with the cache off every call loads every page");
     }
     off.server->Shutdown();

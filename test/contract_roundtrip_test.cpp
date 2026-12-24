@@ -1256,15 +1256,16 @@ int main(int argc, char** argv) {
   {
     grpc_poppler::DocumentCache cache({.max_documents = 1, .max_bytes = 1024});
     cache.Insert("a", "bytes a");
-    Check(!cache.Xref("a").has_value(), "nothing is known of new bytes");
-    cache.RecordXref("a", {.rebuilt = true, .settled = false});
-    cache.RecordXref("b", {.rebuilt = true, .settled = false});
-    Check(cache.Xref("a").has_value() && cache.Xref("a")->rebuilt,
+    Check(!cache.XrefRebuilt("a").has_value(),
+          "nothing is known of new bytes");
+    cache.RecordXrefRebuilt("a", true);
+    cache.RecordXrefRebuilt("b", true);
+    Check(cache.XrefRebuilt("a") == std::optional<bool>(true),
           "the answer is kept beside the bytes");
-    Check(!cache.Xref("b").has_value(),
+    Check(!cache.XrefRebuilt("b").has_value(),
           "no answer is kept for bytes that are not cached");
     cache.Insert("c", "bytes c");
-    Check(!cache.Xref("a").has_value(),
+    Check(!cache.XrefRebuilt("a").has_value(),
           "the answer goes when its bytes are evicted");
   }
 

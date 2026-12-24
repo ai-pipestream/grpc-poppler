@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -50,6 +51,9 @@ struct XrefFacts {
   // as. False too when poppler had anything to say about an entry.
   bool settled = false;
 };
+
+// Tables read for `settled` in this process, for tests.
+uint64_t TableLooks();
 
 // Opens a core document over the bytes with the password, and reads every
 // entry of its table when want_settled (settled is false otherwise). What

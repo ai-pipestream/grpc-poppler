@@ -75,17 +75,19 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
   and `GRPC_POPPLER_CACHE_MAX_BYTES` (default 2 GiB). SHA-256 is boringssl's
   `SHA256` (`src/sha256.cpp`), linked from the `crypto` target gRPC already
   builds; do not add another crypto dependency.
-- **The page inventory is read once per document**
-  (`src/page_inventory.*`, `src/inventory_cache.h`): `ParseTo` loads every
-  page for the header the first time and only the requested pages once the
-  inventory is cached under the verified hash. An answer must be the same
-  either way (`test/page_inventory_test.cpp` compares them for every
-  fixture), so what the cache drops from `ParseTo` may not be something a
-  later read depends on. It is kept only when poppler loaded every page
-  without a word and the cross-reference table is settled (`XrefFacts` in
-  `src/poppler_load.h`): poppler rebuilds an open document's table, or reads
-  older sections of it, on demand and mostly in silence. The font table
-  follows the page range.
+- **The page inventory is read once per document** (`src/document_pages.*`,
+  `src/page_inventory.*`, `src/inventory_cache.h`). `PreparePages` lists the
+  pages for the header and loads those a `Parse` reads. poppler rebuilds an
+  open document's table, or reads older sections of it, on demand and mostly
+  in silence, so what a page says can depend on what was read before. The
+  rule that keeps one answer per request: its pages are read from a newly
+  opened document in which either only they were loaded, or every page was
+  (`KnownDocument::load_all`: the table is not settled, see `XrefFacts` in
+  `src/poppler_load.h`, or poppler said something while loading). Never read
+  them from a document that anything else was read from first, and never let
+  the answer depend on whether the document is known;
+  `test/page_inventory_test.cpp` compares the two for every fixture and for
+  documents made to differ. The font table follows the page range.
 - `ParseStream` (bidi) lives in `src/parse_stream_session.*`: the session
   assembles the chunked upload once and serves the open, `ParsePages` and
   `RenderPages` through the same `ParseTo`/`RenderTo` bodies as `Parse` and

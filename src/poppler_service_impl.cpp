@@ -23,6 +23,7 @@
 #include <poppler/cpp/poppler-version.h>
 
 #include "document_cache.h"
+#include "document_pages.h"
 #include "inventory_cache.h"
 #include "page_inventory.h"
 #include "poppler_attachments.h"
@@ -194,41 +195,6 @@ ResolvedBytes StreamBytes(const std::string* bytes,
   return out;
 }
 
-// The password a request opens its document with, for the readers that
-// open a second, core document over the same bytes.
-std::optional<std::string> DocumentPassword(
-    const pdfv1::PdfDocument& document) {
-  if (!document.has_password()) return std::nullopt;
-  return document.password();
-}
-
-// What a second, core document over the same bytes tells of the
-// cross-reference table of a document that loaded (src/poppler_load.h).
-// poppler says nothing of a rebuild through its error callback, so a repaired
-// document would pass for a sound one. The answer is kept beside the bytes in
-// the document cache: a document addressed by hash, a ParseStream upload
-// included, is opened a second time for it once, not on every call. Bytes
-// sent without a hash are opened again on each call, and nothing is
-// remembered of them that a settled table would matter to.
-XrefFacts XrefOf(const ResolvedBytes& resolved,
-                 const pdfv1::PdfDocument& document, DocumentCache& cache) {
-  const bool by_hash = !resolved.sha256_hex.empty();
-  if (by_hash) {
-    if (const std::optional<XrefFacts> known = cache.Xref(resolved.sha256_hex)) {
-      return *known;
-    }
-  }
-  const XrefFacts facts =
-      ReadXrefFacts(*resolved.bytes, DocumentPassword(document), by_hash);
-  if (by_hash) cache.RecordXref(resolved.sha256_hex, facts);
-  return facts;
-}
-
-// The document-level warning for a rebuilt cross-reference table.
-constexpr const char* kXrefRebuiltWarning =
-    "poppler rebuilt the cross-reference table by scanning the file to open "
-    "the document: startxref or the table is damaged";
-
 // Loads the document, or says why it does not load. poppler-cpp tells
 // only "not opened" from "opened but locked", so the verdict for a
 // failure comes from poppler's core error code for the same bytes
@@ -253,15 +219,7 @@ void LoadDocument(const std::string& data, const pdfv1::PdfDocument& request,
     out->detail = "no %PDF- header in the first 1024 bytes";
     return;
   }
-  std::string owner;
-  std::string user;
-  if (request.has_password()) {
-    owner = request.password();
-    user = request.password();
-  }
-  out->doc.reset(poppler::document::load_from_raw_data(data.data(),
-                                                       data.size(), owner,
-                                                       user));
+  out->doc = OpenDocument(data, request);
   // Every way poppler's SecurityHandler fails to set itself up
   // (poppler/SecurityHandler.cc at the pinned version): no handler by that
   // /Filter name, or a Standard handler dictionary it cannot use. A handler
@@ -541,38 +499,6 @@ std::vector<poppler::font_info> FontsOf(const poppler::document& document,
   return fonts;
 }
 
-// Lists the document's pages in header and puts the pages of span in pages.
-// The first time every page is loaded; afterwards the list comes from the
-// cache and only the pages of span are loaded. That is only right for a
-// document that reads the same whatever is read first: its table is settled
-// (src/poppler_load.h) and poppler loaded every page without a word. Any
-// other document is read in full every time, as is one sent without a hash.
-void ListPages(const ResolvedBytes& resolved,
-               const pdfv1::PdfDocument& request, bool settled,
-               const poppler::document& document, int page_count, PageSpan span,
-               PopplerErrorScope& errors, InventoryCache& cache,
-               pdfv1::ParseHeader* header,
-               std::vector<std::unique_ptr<poppler::page>>* pages,
-               std::vector<pdfv1::ParseWarning>* warnings) {
-  const bool reusable = settled && !resolved.sha256_hex.empty();
-  const InventoryCache::Key key{
-      resolved.sha256_hex, resolved.bytes->size(), page_count,
-      request.has_password() ? Sha256Hex(request.password()) : ""};
-  if (reusable) {
-    if (const std::shared_ptr<const PageList> known = cache.Lookup(key)) {
-      *pages = LoadPages(document, span, errors, warnings);
-      *header->mutable_pages() = *known;
-      return;
-    }
-  }
-  const size_t said_before = warnings->size();
-  *header->mutable_pages() =
-      ReadPageInventory(document, page_count, span, errors, pages, warnings);
-  if (reusable && warnings->size() == said_before) {
-    cache.Insert(key, std::make_shared<const PageList>(header->pages()));
-  }
-}
-
 pdfv1::FontKind MapFontKind(poppler::font_info::type_enum type) {
   switch (type) {
     case poppler::font_info::type1:
@@ -675,15 +601,6 @@ grpc::Status PopplerServiceImpl::ParseTo(
   // What loading the document said (a rebuilt xref table, a damaged page
   // tree) is about the document as a whole: no page, no family.
   engine_errors.Take(std::nullopt, std::nullopt, &warnings);
-  XrefFacts xref;
-  if (loaded.status == pdfv1::LOAD_STATUS_OK) {
-    xref = XrefOf(resolved, request->document(), cache_);
-    if (xref.rebuilt) {
-      warnings.emplace_back().set_message(kXrefRebuiltWarning);
-    }
-    // A core open that found out says again what the load said.
-    engine_errors.TakeAfterReopen(std::nullopt, std::nullopt, &warnings);
-  }
   const bool want_text = WantFamily(*request, pdfv1::PDF_FAMILY_TEXT_CELLS);
   const bool want_fields = WantFamily(*request, pdfv1::PDF_FAMILY_FORM_FIELDS);
   const bool want_fonts = WantFamily(*request, pdfv1::PDF_FAMILY_FONTS);
@@ -691,11 +608,14 @@ grpc::Status PopplerServiceImpl::ParseTo(
   // families that read none; index 0 is span.begin, null for a page poppler
   // cannot load.
   std::vector<std::unique_ptr<poppler::page>> pages;
-  if (loaded.status == pdfv1::LOAD_STATUS_OK) {
-    ListPages(resolved, request->document(), xref.settled, *loaded.doc,
-              page_count,
-              want_text || want_fields || want_fonts ? span : PageSpan(),
-              engine_errors, inventories_, header, &pages, &warnings);
+  if (loaded.status == pdfv1::LOAD_STATUS_OK &&
+      !PreparePages(*resolved.bytes, resolved.sha256_hex, request->document(),
+                    page_count,
+                    want_text || want_fields || want_fonts ? span : PageSpan(),
+                    engine_errors, cache_, inventories_, &loaded.doc, header,
+                    &pages, &warnings)) {
+    return grpc::Status(grpc::StatusCode::INTERNAL,
+                        "poppler opened the document once and not again");
   }
   if (!WriteUngated(gate, writer, header_msg) ||
       loaded.status != pdfv1::LOAD_STATUS_OK) {
@@ -1221,7 +1141,8 @@ grpc::Status PopplerServiceImpl::RenderTo(
   {
     std::vector<pdfv1::ParseWarning> load_said;
     engine_errors.Take(std::nullopt, std::nullopt, &load_said);
-    if (XrefOf(resolved, request->document(), cache_).rebuilt) {
+    if (XrefRebuiltAtLoad(*resolved.bytes, resolved.sha256_hex,
+                          request->document(), cache_)) {
       load_said.emplace_back().set_message(kXrefRebuiltWarning);
     }
     engine_errors.TakeAfterReopen(std::nullopt, std::nullopt, &load_said);

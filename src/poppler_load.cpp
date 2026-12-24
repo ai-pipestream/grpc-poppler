@@ -2,6 +2,7 @@
 
 #include "poppler_load.h"
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -49,6 +50,12 @@ int CoreLoadErrorCode(const std::string& data,
   return doc.isOk() ? errNone : doc.getErrorCode();
 }
 
+namespace {
+std::atomic<uint64_t> table_looks{0};
+}  // namespace
+
+uint64_t TableLooks() { return table_looks.load(std::memory_order_relaxed); }
+
 XrefFacts ReadXrefFacts(const std::string& data,
                         const std::optional<std::string>& password,
                         bool want_settled) {
@@ -70,6 +77,7 @@ XrefFacts ReadXrefFacts(const std::string& data,
   XrefFacts facts;
   facts.rebuilt = rebuilt;
   if (!want_settled || !doc.isOk()) return facts;
+  table_looks.fetch_add(1, std::memory_order_relaxed);
 
   rebuilt = false;
   // Said about the table and not about the request, which may never need the
