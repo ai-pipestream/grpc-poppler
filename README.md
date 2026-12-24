@@ -115,16 +115,23 @@ the gRPC build already compiles; there is no new dependency.
 What the pages of a document measure is remembered the same way. The
 `Parse` header lists every page whatever the range, so the first `Parse` of
 a document loads all its pages; the next ones for the same hash load only
-the pages they ask for, and answer the same. This holds for `ParseStream`
-too. A document sent without a hash is read in full on every call, and so
-is one whose cross-reference table poppler has to rebuild while it loads the
-pages, because that changes how the rest of the document reads. Two env
-knobs bound what is kept; `0` in either turns it off:
+the pages they ask for. This holds for `ParseStream` too. These are read in
+full on every call:
+
+- a document sent without a hash;
+- a document poppler had anything to say about while it loaded the pages;
+- a document whose cross-reference table changes as it is read (it leaves
+  out object numbers, or an update gives a `/Size` smaller than the objects
+  it leaves in place), because there what one page says depends on which
+  other pages were read;
+- a document with more pages than the second knob below allows.
+
+`0` in either knob turns the memory off:
 
 | Env var | Default | Meaning |
 |---|---|---|
 | `GRPC_POPPLER_INVENTORY_MAX_DOCUMENTS` | `8` | most documents remembered at once |
-| `GRPC_POPPLER_INVENTORY_MAX_ENTRIES` | `100000` | total pages and page warnings remembered |
+| `GRPC_POPPLER_INVENTORY_MAX_PAGES` | `100000` | total pages remembered |
 
 With a page range, the font table lists the fonts of the pages in the range,
 which are the ones their text can name, as grpc-pdfium does. Without a range

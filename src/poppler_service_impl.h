@@ -47,7 +47,7 @@ class PopplerServiceImpl final
  public:
   // Cache limits from GRPC_POPPLER_CACHE_MAX_DOCUMENTS /
   // GRPC_POPPLER_CACHE_MAX_BYTES, and for the page inventories from
-  // GRPC_POPPLER_INVENTORY_MAX_DOCUMENTS / GRPC_POPPLER_INVENTORY_MAX_ENTRIES.
+  // GRPC_POPPLER_INVENTORY_MAX_DOCUMENTS / GRPC_POPPLER_INVENTORY_MAX_PAGES.
   PopplerServiceImpl()
       : cache_(DocumentCache::LimitsFromEnv()),
         inventories_(InventoryCache::LimitsFromEnv()) {}

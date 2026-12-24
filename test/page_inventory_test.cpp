@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -29,7 +30,7 @@
 
 namespace pdfv1 = ai::protomolt::parse::pdf::v1;
 using grpc_poppler::InventoryCache;
-using grpc_poppler::PageInventory;
+using grpc_poppler::PageList;
 using grpc_poppler::PageLoads;
 
 namespace {
@@ -53,31 +54,34 @@ std::string ReadFile(const std::filesystem::path& path) {
 constexpr std::array<const char*, 3> kFonts = {"Helvetica", "Times-Roman",
                                                "Courier"};
 
-// A document of count Letter pages. Page i draws "Page<i>" in kFonts[i % 3],
-// the one font in its resources. tag makes the bytes, and so the hash, its
-// own.
-//
-// The cross-reference entry of misplaced_page, when there is one, points
-// into the middle of nowhere: poppler opens the document as a sound one and
-// rebuilds the table from a scan of the file when it first needs that page.
-// The scan also finds what the table leaves out, a second content stream
-// for page 2 that draws "Leftover". The page tree has a null where
-// null_page would be.
-struct Damage {
-  std::optional<int> misplaced_page;
-  std::optional<int> null_page;
-};
+// The objects of a document of count Letter pages: catalog, page tree, the
+// three fonts, then a page and its content stream by turns. Page i draws
+// "Page<i>" in kFonts[i % 3], the one font in its resources. The page tree
+// has a null where null_page would be.
+constexpr int kFirstPage = 3 + static_cast<int>(kFonts.size());
+int PageObject(int page) { return kFirstPage + 2 * page; }
+int ContentObject(int page) { return PageObject(page) + 1; }
 
-std::string MakePdf(int count, const std::string& tag,
-                    const Damage& damage = {}) {
+std::string Content(const std::string& text) {
+  const std::string content = "BT /F1 24 Tf 72 700 Td (" + text + ") Tj ET";
+  return "<< /Length " + std::to_string(content.size()) + " >>\nstream\n" +
+         content + "\nendstream";
+}
+
+// extra goes into the page's dictionary.
+std::string Page(int page, int content, const std::string& extra = "") {
+  return "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << "
+         "/Font << /F1 " +
+         std::to_string(3 + page % 3) + " 0 R >> >> /Contents " +
+         std::to_string(content) + " 0 R " + extra + " >>";
+}
+
+std::vector<std::string> Objects(int count, std::optional<int> null_page = {}) {
   std::vector<std::string> objects;
   objects.push_back("<< /Type /Catalog /Pages 2 0 R >>");
-  const int first_page = 3 + static_cast<int>(kFonts.size());
   std::string kids;
   for (int i = 0; i < count; ++i) {
-    kids += damage.null_page == i
-                ? "null "
-                : std::to_string(first_page + 2 * i) + " 0 R ";
+    kids += null_page == i ? "null " : std::to_string(PageObject(i)) + " 0 R ";
   }
   objects.push_back("<< /Type /Pages /Kids [" + kids + "] /Count " +
                     std::to_string(count) + " >>");
@@ -86,41 +90,170 @@ std::string MakePdf(int count, const std::string& tag,
                       font + " >>");
   }
   for (int i = 0; i < count; ++i) {
-    objects.push_back(
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << "
-        "/Font << /F1 " +
-        std::to_string(3 + i % 3) + " 0 R >> >> /Contents " +
-        std::to_string(first_page + 2 * i + 1) + " 0 R >>");
-    const std::string content =
-        "BT /F1 24 Tf 72 700 Td (Page" + std::to_string(i) + ") Tj ET";
-    objects.push_back("<< /Length " + std::to_string(content.size()) +
-                      " >>\nstream\n" + content + "\nendstream");
+    objects.push_back(Page(i, ContentObject(i)));
+    objects.push_back(Content("Page" + std::to_string(i)));
   }
-  std::string out = "%PDF-1.7\n%" + tag + "\n";
-  std::vector<size_t> offsets;
-  for (size_t i = 0; i < objects.size(); ++i) {
-    offsets.push_back(out.size());
-    out += std::to_string(i + 1) + " 0 obj\n" + objects[i] + "\nendobj\n";
+  return objects;
+}
+
+// A file under construction: the offset of each object number written.
+struct File {
+  std::string out;
+  std::map<int, size_t> offsets;
+
+  explicit File(const std::string& tag) : out("%PDF-1.7\n%" + tag + "\n") {}
+
+  void Add(int number, const std::string& body) {
+    offsets[number] = out.size();
+    out += std::to_string(number) + " 0 obj\n" + body + "\nendobj\n";
   }
+  void AddAll(const std::vector<std::string>& objects) {
+    for (size_t i = 0; i < objects.size(); ++i) {
+      Add(static_cast<int>(i) + 1, objects[i]);
+    }
+  }
+  static std::string Trailer(int size, std::optional<size_t> prev) {
+    return "/Size " + std::to_string(size) + " /Root 1 0 R" +
+           (prev.has_value() ? " /Prev " + std::to_string(*prev) : "");
+  }
+  // A table of the object numbers given, one subsection each and 0 with
+  // them, and the end of the file. Returns where the table starts.
+  size_t EndWithTable(const std::map<int, size_t>& entries, int size,
+                      std::optional<size_t> prev = std::nullopt) {
+    const size_t at = out.size();
+    out += "xref\n0 1\n0000000000 65535 f \n";
+    for (const auto& [number, offset] : entries) {
+      std::array<char, 32> line{};
+      std::snprintf(line.data(), line.size(), "%010zu 00000 n \n", offset);
+      out += std::to_string(number) + " 1\n" + line.data();
+    }
+    out += "trailer\n<< " + Trailer(size, prev) + " >>\nstartxref\n" +
+           std::to_string(at) + "\n%%EOF\n";
+    return at;
+  }
+  // The same as a cross-reference stream, object number `number`.
+  size_t EndWithStream(const std::map<int, size_t>& entries, int size,
+                       int number, std::optional<size_t> prev = std::nullopt) {
+    const size_t at = out.size();
+    std::map<int, size_t> all = entries;
+    all[number] = at;
+    std::string index = "0 1 ";
+    std::string data("\0\0\0\0\0\xff\xff", 7);
+    for (const auto& [entry, offset] : all) {
+      index += std::to_string(entry) + " 1 ";
+      data += '\1';
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        data += static_cast<char>((offset >> shift) & 0xff);
+      }
+      data += std::string(2, '\0');
+    }
+    out += std::to_string(number) + " 0 obj\n<< /Type /XRef /W [1 4 2] /Index [" +
+           index + "] " + Trailer(size, prev) + " /Length " +
+           std::to_string(data.size()) + " >>\nstream\n" + data +
+           "\nendstream\nendobj\nstartxref\n" + std::to_string(at) +
+           "\n%%EOF\n";
+    return at;
+  }
+};
+
+// The cross-reference entry of misplaced_page, when there is one, points
+// off_by bytes past the page: poppler opens the document as a sound one and
+// rebuilds the table from a scan of the file when it first needs that page.
+// The scan also finds what the table leaves out, a second content stream
+// for page 2 that draws "Leftover".
+struct Damage {
+  std::optional<int> misplaced_page;
+  std::optional<int> null_page;
+  size_t off_by = 9;
+};
+
+std::string MakePdf(int count, const std::string& tag,
+                    const Damage& damage = {}) {
+  File file(tag);
+  file.AddAll(Objects(count, damage.null_page));
+  std::map<int, size_t> entries = file.offsets;
   if (damage.misplaced_page.has_value()) {
-    offsets[static_cast<size_t>(first_page + 2 * *damage.misplaced_page - 1)] +=
-        9;
-    const std::string content = "BT /F1 24 Tf 72 700 Td (Leftover) Tj ET";
-    out += std::to_string(first_page + 2 * 2 + 1) + " 0 obj\n<< /Length " +
-           std::to_string(content.size()) + " >>\nstream\n" + content +
-           "\nendstream\nendobj\n";
+    entries[PageObject(*damage.misplaced_page)] += damage.off_by;
+    file.Add(ContentObject(2), Content("Leftover"));
   }
-  const size_t xref = out.size();
-  const std::string size = std::to_string(objects.size() + 1);
-  out += "xref\n0 " + size + "\n0000000000 65535 f \n";
-  for (const size_t offset : offsets) {
-    std::array<char, 32> line{};
-    std::snprintf(line.data(), line.size(), "%010zu 00000 n \n", offset);
-    out += line.data();
+  file.EndWithTable(entries, PageObject(count));
+  return file.out;
+}
+
+// The table leaves page 5 out: poppler rebuilds it when it first needs that
+// page, and says nothing. Page 2 then reads "Leftover".
+std::string UnlistedPage(int count) {
+  File file("unlisted page of " + std::to_string(count));
+  file.AddAll(Objects(count));
+  std::map<int, size_t> entries = file.offsets;
+  entries.erase(PageObject(5));
+  file.Add(ContentObject(2), Content("Leftover"));
+  file.EndWithTable(entries, PageObject(count));
+  return file.out;
+}
+
+// An update whose /Size stops short of objects that only the older section
+// lists, page 2's content among them. poppler does not find that content
+// until something else has made it read the older section.
+std::string ShortUpdate(bool streams) {
+  constexpr int kPages = 8;
+  const int moved = PageObject(kPages);
+  std::vector<std::string> objects = Objects(kPages);
+  objects[static_cast<size_t>(PageObject(2)) - 1] = Page(2, moved);
+  objects.push_back(Content("Moved"));
+  File file(streams ? "short update, streams" : "short update, tables");
+  file.AddAll(objects);
+  const int size = moved + 1;
+  const size_t first = streams
+                           ? file.EndWithStream(file.offsets, size + 1, size)
+                           : file.EndWithTable(file.offsets, size);
+  // Rewritten: the catalog, the page tree, the fonts and page 2. The other
+  // pages are in the older section alone.
+  file.offsets.clear();
+  for (const int number : {1, 2, 3, 4, 5, PageObject(2)}) {
+    file.Add(number, objects[static_cast<size_t>(number) - 1]);
   }
-  out += "trailer\n<< /Size " + size + " /Root 1 0 R >>\nstartxref\n" +
-         std::to_string(xref) + "\n%%EOF\n";
-  return out;
+  const int short_size = moved - 1;
+  if (streams) {
+    // The section is an object too; it takes the place of page 6's content.
+    file.EndWithStream(file.offsets, short_size, ContentObject(6), first);
+  } else {
+    file.EndWithTable(file.offsets, short_size, first);
+  }
+  return file.out;
+}
+
+// A sound update: the newer section lists page 1 alone, rewritten, and the
+// older one the rest.
+std::string SoundUpdate(int count) {
+  File file("sound update");
+  file.AddAll(Objects(count));
+  const int size = PageObject(count);
+  const size_t first = file.EndWithTable(file.offsets, size);
+  file.offsets.clear();
+  file.Add(ContentObject(1), Content("Updated"));
+  file.EndWithTable(file.offsets, size, first);
+  return file.out;
+}
+
+// Page 0 has an annotation whose /P is no page of the tree, so reading it
+// walks the whole tree, past the slip in page 6's dictionary.
+std::string StrayAnnotation() {
+  constexpr int kPages = 8;
+  const int annotation = PageObject(kPages);
+  std::vector<std::string> objects = Objects(kPages);
+  objects[static_cast<size_t>(PageObject(0)) - 1] =
+      Page(0, ContentObject(0),
+           "/Annots [" + std::to_string(annotation) + " 0 R]");
+  objects[static_cast<size_t>(PageObject(6)) - 1] =
+      Page(6, ContentObject(6), "/Junk <GG>");
+  objects.push_back(
+      "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (note) "
+      "/P 3 0 R >>");
+  File file("stray annotation");
+  file.AddAll(objects);
+  file.EndWithTable(file.offsets, annotation + 1);
+  return file.out;
 }
 
 struct Running {
@@ -261,6 +394,12 @@ void CheckPageByPage(Running& running) {
   Check(past.page_loads == 0 && past.FontTable().empty() &&
             past.Header().pages_size() == kPages,
         "a range past the end loads no page and lists no font");
+  const Answer fonts = Parse(
+      running,
+      ByHash(Request(pdf, std::pair{4u, 5u}, {pdfv1::PDF_FAMILY_FONTS}), false));
+  Check(fonts.page_loads == 1 &&
+            fonts.FontTable() == std::set<std::string>{kFonts[1]},
+        "fonts alone load the pages they are asked for");
   const Answer header = Parse(
       running,
       ByHash(Request(pdf, std::nullopt, {pdfv1::PDF_FAMILY_PAGE_INVENTORY}),
@@ -323,23 +462,35 @@ void CheckStream(Running& running) {
 }
 
 // A document's answers must not depend on whether its inventory was known:
-// every fixture, every family, with and without a range.
+// all families at once, then each of those that read pages alone, with and
+// without a range.
 void CheckSameAnswers(Running& running, const std::string& name,
                       const std::string& pdf, const std::string& password) {
-  for (const Range& range : std::vector<Range>{
-           std::nullopt, std::pair{0u, 1u}, std::pair{1u, 2u},
-           std::pair{1u, 3u}}) {
-    pdfv1::ParseRequest request = Request(pdf, range);
-    if (!password.empty()) request.mutable_document()->set_password(password);
-    const std::string where =
-        name + (range.has_value() ? " [" + std::to_string(range->first) + ", " +
-                                        std::to_string(range->second) + ")"
-                                  : "");
-    const std::string fresh = Parse(running, request).Printed();
-    Parse(running, ByHash(request, true));
-    const std::string known = Parse(running, ByHash(request, false)).Printed();
-    Check(known == fresh, where + " is answered differently once known:\n" +
-                              fresh + "\n--- known ---\n" + known);
+  const std::vector<std::vector<pdfv1::PdfFamily>> wanted = {
+      {},
+      {pdfv1::PDF_FAMILY_TEXT_CELLS},
+      {pdfv1::PDF_FAMILY_FONTS},
+      {pdfv1::PDF_FAMILY_FORM_FIELDS},
+      {pdfv1::PDF_FAMILY_PAGE_INVENTORY}};
+  for (const std::vector<pdfv1::PdfFamily>& families : wanted) {
+    for (const Range& range : std::vector<Range>{
+             std::nullopt, std::pair{0u, 1u}, std::pair{1u, 2u},
+             std::pair{2u, 3u}, std::pair{1u, 3u}}) {
+      pdfv1::ParseRequest request = Request(pdf, range, families);
+      if (!password.empty()) request.mutable_document()->set_password(password);
+      const std::string where =
+          name + (range.has_value() ? " [" + std::to_string(range->first) +
+                                          ", " + std::to_string(range->second) +
+                                          ")"
+                                    : "") +
+          (families.empty() ? "" : " " + pdfv1::PdfFamily_Name(families[0]));
+      const std::string fresh = Parse(running, request).Printed();
+      Parse(running, ByHash(request, true));
+      const std::string known =
+          Parse(running, ByHash(request, false)).Printed();
+      Check(known == fresh, where + " is answered differently once known:\n" +
+                                fresh + "\n--- known ---\n" + known);
+    }
   }
 }
 
@@ -349,8 +500,8 @@ void CheckMissingPages(Running& running, const std::string& pdf) {
         Parse(running, ByHash(Request(pdf, std::pair{0u, 1u},
                                       {pdfv1::PDF_FAMILY_TEXT_CELLS}),
                               first));
-    Check(answer.page_loads == (first ? 3 : 1),
-          "missing_pages.pdf loads its pages once");
+    Check(answer.page_loads == 3,
+          "a document with pages poppler cannot load is read in full each time");
     std::set<uint32_t> named;
     for (const auto& warning : answer.Trailer().warnings()) {
       if (warning.family() == pdfv1::PDF_FAMILY_PAGE_INVENTORY &&
@@ -366,9 +517,12 @@ void CheckMissingPages(Running& running, const std::string& pdf) {
 
 // Loading page 5 makes poppler rebuild the open document's cross-reference
 // table, and page 2 then reads differently, so no call may skip it.
-void CheckRebuiltTable(Running& running) {
+// With off_by 10 the page reads as one long broken string, and poppler says
+// more about that than is kept.
+void CheckRebuiltTable(Running& running, size_t off_by) {
   constexpr int kPages = 8;
-  const std::string pdf = MakePdf(kPages, "misplaced", {5, std::nullopt});
+  const std::string pdf =
+      MakePdf(kPages, "misplaced", {5, std::nullopt, off_by});
   std::string first;
   for (int i = 0; i < 3; ++i) {
     const Answer answer =
@@ -383,75 +537,148 @@ void CheckRebuiltTable(Running& running) {
       said = said || (warning.page_index() == 5 &&
                       warning.message().find("xref num") != std::string::npos);
     }
-    Check(said, "the rebuild is reported on the page that caused it");
+    Check(said || off_by != 9,
+          "the rebuild is reported on the page that caused it");
     if (i == 0) first = answer.Printed();
     Check(answer.Printed() == first, "every call gives the same answer");
   }
 }
 
-// The saving itself: a page of a long document comes sooner once the
-// document's inventory is known. The best of several calls stands for each,
-// so a busy machine does not decide.
-void CheckFaster(Running& running) {
-  constexpr int kPages = 3000;
-  auto first = std::chrono::nanoseconds::max();
-  auto later = first;
-  for (int round = 0; round < 5; ++round) {
-    const std::string pdf = MakePdf(kPages, "round " + std::to_string(round));
-    const pdfv1::ParseRequest request =
-        Request(pdf, std::pair{7u, 8u}, kTextAndFonts);
-    // The bytes are uploaded and hashed ahead of both.
-    grpc::ClientContext ctx;
-    pdfv1::ProbeRequest probe;
-    *probe.mutable_document() = ByHash(request, true).document();
-    pdfv1::ProbeResponse probed;
-    Check(running.stub->Probe(&ctx, probe, &probed).ok(), "Probe answers");
-    first = std::min(first, Parse(running, ByHash(request, false)).took);
-    later = std::min(later, Parse(running, ByHash(request, false)).took);
-  }
-  std::printf("one page of %d: first %.2f ms, later %.2f ms\n", kPages,
-              static_cast<double>(first.count()) / 1e6,
-              static_cast<double>(later.count()) / 1e6);
-  Check(later < first, "a later page comes faster than the first");
+// A document in which reading one page changes what is said or read of
+// another. No call may skip a page of it.
+void CheckUnsettled(Running& running, const std::string& name,
+                    const std::string& pdf, const std::string& page_two,
+                    uint64_t pages = 8) {
+  CheckSameAnswers(running, name, pdf, "");
+  const Answer answer = Parse(
+      running, ByHash(Request(pdf, std::pair{2u, 3u}, kTextAndFonts), false));
+  Check(answer.page_loads == pages, name + ": read in full each time");
+  Check(answer.Text() == page_two,
+        name + ": page 2 reads " + page_two + "got " + answer.Text());
 }
 
-std::shared_ptr<const PageInventory> Inventory(int pages, int warnings) {
-  auto inventory = std::make_shared<PageInventory>();
-  for (int i = 0; i < pages; ++i) inventory->pages.Add();
-  inventory->warnings.resize(static_cast<size_t>(warnings));
+// Most updated documents are sound, and theirs is remembered.
+void CheckSoundUpdate(Running& running) {
+  const std::string pdf = SoundUpdate(8);
+  CheckSameAnswers(running, "a sound update", pdf, "");
+  const Answer answer = Parse(
+      running, ByHash(Request(pdf, std::pair{1u, 2u}, kTextAndFonts), false));
+  Check(answer.page_loads == 1 && answer.Text() == "Updated ",
+        "an updated page of a sound document is read alone, got " +
+            answer.Text());
+}
+
+// The saving itself: a page of a long document comes sooner when its
+// inventory is remembered than from a server that remembers none. Both have
+// been asked for the document before. The best of several calls stands for
+// each, so a busy machine does not decide.
+void CheckFaster(Running& running, Running& forgetful) {
+  const std::string pdf = MakePdf(3000, "faster");
+  const pdfv1::ParseRequest request =
+      Request(pdf, std::pair{7u, 8u}, kTextAndFonts);
+  std::array<std::chrono::nanoseconds, 2> best;
+  best.fill(std::chrono::nanoseconds::max());
+  const std::array<Running*, 2> servers = {&running, &forgetful};
+  for (Running* server : servers) Parse(*server, ByHash(request, true));
+  for (int round = 0; round < 8; ++round) {
+    for (size_t i = 0; i < servers.size(); ++i) {
+      best[i] = std::min(best[i], Parse(*servers[i], ByHash(request, false)).took);
+    }
+  }
+  std::printf("one page of 3000: remembered %.2f ms, forgotten %.2f ms\n",
+              static_cast<double>(best[0].count()) / 1e6,
+              static_cast<double>(best[1].count()) / 1e6);
+  Check(best[0] < best[1], "a remembered document gives a page faster");
+}
+
+// A document may read differently for another password, so an inventory is
+// remembered with the one it was read with.
+void CheckPasswords(Running& running, const std::string& pdf) {
+  const auto loads = [&](const std::string& password) {
+    pdfv1::ParseRequest request = Request(pdf, std::pair{9u, 10u});
+    request.mutable_document()->set_password(password);
+    return Parse(running, ByHash(request, true)).page_loads;
+  };
+  const uint64_t pages = loads("user");
+  Check(pages > 0 && loads("user") == 0,
+        "the same password finds the inventory");
+  Check(loads("owner") == pages && loads("owner") == 0,
+        "another password reads the pages itself");
+}
+
+// The page tree is a number: poppler counts no pages and says so.
+void CheckNoPageTree(Running& running) {
+  std::vector<std::string> objects = Objects(3);
+  objects[1] = "42";
+  File file("no page tree");
+  file.AddAll(objects);
+  file.EndWithTable(file.offsets, PageObject(3));
+  CheckSameAnswers(running, "no page tree", file.out, "");
+}
+
+std::shared_ptr<const PageList> Inventory(int pages) {
+  auto inventory = std::make_shared<PageList>();
+  for (int i = 0; i < pages; ++i) inventory->Add();
   return inventory;
 }
 
 void CheckCacheBounds() {
-  InventoryCache cache({2, 10});
   const InventoryCache::Key a{"a", 1, 4};
   const InventoryCache::Key b{"b", 1, 4};
   const InventoryCache::Key c{"c", 1, 1};
-  cache.Insert(a, Inventory(4, 0));
-  cache.Insert(b, Inventory(4, 0));
-  Check(cache.Lookup(a) != nullptr && cache.Lookup(b) != nullptr,
+  InventoryCache two({2, 100});
+  two.Insert(a, Inventory(4));
+  two.Insert(b, Inventory(4));
+  Check(two.Lookup(a) != nullptr && two.Lookup(b) != nullptr,
         "two inventories fit");
-  Check(cache.Lookup({"a", 2, 4}) == nullptr &&
-            cache.Lookup({"a", 1, 5}) == nullptr,
+  Check(two.Lookup({"a", 2, 4}) == nullptr &&
+            two.Lookup({"a", 1, 5}) == nullptr,
         "another size or page count under the same hash is a miss");
-  Check(cache.Lookup(a) != nullptr, "a is the one used last");
-  cache.Insert(c, Inventory(1, 0));
-  Check(cache.Lookup(b) == nullptr && cache.Lookup(a) != nullptr &&
-            cache.Lookup(c) != nullptr,
+  Check(two.Lookup({"a", 1, 4, "password"}) == nullptr,
+        "so is another password");
+  Check(two.Lookup(a) != nullptr, "a is the one used last");
+  two.Insert(c, Inventory(1));
+  Check(two.Lookup(b) == nullptr && two.Lookup(a) != nullptr &&
+            two.Lookup(c) != nullptr,
         "past the document count the one unused longest goes");
-  cache.Insert(b, Inventory(4, 3));
-  Check(cache.Lookup(b) != nullptr && cache.Lookup(a) == nullptr &&
-            cache.Lookup(c) != nullptr,
-        "past the total the one unused longest goes, warnings counted");
-  cache.Insert(a, Inventory(11, 0));
-  Check(cache.Lookup(a) == nullptr && cache.Lookup(b) != nullptr,
+
+  InventoryCache ten({100, 10});
+  ten.Insert(a, Inventory(4));
+  ten.Insert(b, Inventory(4));
+  ten.Insert(c, Inventory(2));
+  Check(ten.Lookup(a) != nullptr && ten.Lookup(b) != nullptr &&
+            ten.Lookup(c) != nullptr,
+        "ten pages fit");
+  ten.Insert(c, Inventory(3));
+  Check(ten.Lookup(a) == nullptr && ten.Lookup(b) != nullptr &&
+            ten.Lookup(c) != nullptr,
+        "past the total of pages the one unused longest goes");
+  ten.Insert(a, Inventory(11));
+  Check(ten.Lookup(a) == nullptr && ten.Lookup(b) != nullptr,
         "one past the total alone is not kept and evicts nothing");
-  for (int i = 0; i < 20; ++i) cache.Insert(b, Inventory(4, 3));
-  Check(cache.Lookup(b) != nullptr && cache.Lookup(c) != nullptr,
+  for (int i = 0; i < 20; ++i) ten.Insert(b, Inventory(4));
+  Check(ten.Lookup(b) != nullptr && ten.Lookup(c) != nullptr,
         "the same document again is counted once");
   InventoryCache off({0, 10});
-  off.Insert(a, Inventory(1, 0));
+  off.Insert(a, Inventory(1));
   Check(off.Lookup(a) == nullptr, "a limit of 0 documents keeps nothing");
+  InventoryCache none({8, 0});
+  none.Insert({"empty", 1, 0}, Inventory(0));
+  Check(none.Lookup({"empty", 1, 0}) == nullptr,
+        "a limit of 0 pages keeps not even an empty inventory");
+}
+
+void CheckLimitsFromEnv() {
+  Check(InventoryCache::LimitsFromEnv().max_documents == 8 &&
+            InventoryCache::LimitsFromEnv().max_pages == 100'000,
+        "the limits have the defaults the README gives");
+  setenv("GRPC_POPPLER_INVENTORY_MAX_DOCUMENTS", "3", 1);
+  setenv("GRPC_POPPLER_INVENTORY_MAX_PAGES", "7", 1);
+  Check(InventoryCache::LimitsFromEnv().max_documents == 3 &&
+            InventoryCache::LimitsFromEnv().max_pages == 7,
+        "the environment sets the limits");
+  unsetenv("GRPC_POPPLER_INVENTORY_MAX_DOCUMENTS");
+  unsetenv("GRPC_POPPLER_INVENTORY_MAX_PAGES");
 }
 
 }  // namespace
@@ -462,10 +689,12 @@ int main(int argc, char** argv) {
     return 2;
   }
   CheckCacheBounds();
+  CheckLimitsFromEnv();
   Running running;
   CheckPageByPage(running);
   CheckStream(running);
   const std::filesystem::path fixtures(argv[1]);
+  CheckPasswords(running, ReadFile(fixtures / "encrypted.pdf"));
   CheckMissingPages(running, ReadFile(fixtures / "missing_pages.pdf"));
   int compared = 0;
   for (const auto& file : std::filesystem::directory_iterator(fixtures)) {
@@ -487,10 +716,25 @@ int main(int argc, char** argv) {
   }
   Check(said, "poppler reports the null in the page tree");
   CheckSameAnswers(running, "null in the page tree", null_page, "");
-  CheckRebuiltTable(running);
-  CheckFaster(running);
+  CheckRebuiltTable(running, 9);
+  CheckRebuiltTable(running, 10);
+  CheckUnsettled(running, "a page the table leaves out", UnlistedPage(8),
+                 "Leftover ");
+  // poppler sizes a rebuilt table in steps of 256 entries: with 125 pages it
+  // is as long as the one it replaces.
+  Check(PageObject(125) == 256, "125 pages make 256 entries");
+  CheckUnsettled(running, "a page left out of 256 entries", UnlistedPage(125),
+                 "Leftover ", 125);
+  CheckUnsettled(running, "a short update, streams", ShortUpdate(true),
+                 "Moved ");
+  CheckUnsettled(running, "a short update, tables", ShortUpdate(false),
+                 "Moved ");
+  CheckUnsettled(running, "a stray annotation", StrayAnnotation(), "Page2 ");
+  CheckSoundUpdate(running);
+  CheckNoPageTree(running);
   {
     Running off({0, 0});
+    CheckFaster(running, off);
     const std::string pdf = MakePdf(9, "off");
     for (const bool first : {true, false}) {
       Check(Parse(off, ByHash(Request(pdf, std::pair{0u, 1u}), first))

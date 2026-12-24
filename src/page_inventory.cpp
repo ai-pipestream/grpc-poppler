@@ -3,7 +3,6 @@
 #include "page_inventory.h"
 
 #include <atomic>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -57,45 +56,42 @@ int RotationDegrees(const poppler::page& page) {
   }
 }
 
-PageInventory ReadPageInventory(
-    const poppler::document& document, PageSpan span,
+PageList ReadPageInventory(
+    const poppler::document& document, int page_count, PageSpan span,
     PopplerErrorScope& errors,
-    std::vector<std::unique_ptr<poppler::page>>* loaded) {
-  PageInventory inventory;
+    std::vector<std::unique_ptr<poppler::page>>* loaded,
+    std::vector<pdfv1::ParseWarning>* warnings) {
+  PageList pages;
   loaded->clear();
-  for (int i = 0; i < document.pages(); ++i) {
+  for (int i = 0; i < page_count; ++i) {
     std::unique_ptr<poppler::page> page = LoadPage(document, i);
     if (page == nullptr) {
       // A page tree that holds fewer pages than its /Count.
-      pdfv1::ParseWarning& warning = inventory.warnings.emplace_back();
+      pdfv1::ParseWarning& warning = warnings->emplace_back();
       warning.set_page_index(static_cast<uint32_t>(i));
       warning.set_family(pdfv1::PDF_FAMILY_PAGE_INVENTORY);
       warning.set_message("poppler could not load page " + std::to_string(i) +
                           "; it is left out of the inventory and the page "
                           "chunks");
     } else {
-      DescribePage(*page, i, inventory.pages.Add());
+      DescribePage(*page, i, pages.Add());
     }
-    // XRef::fetch (poppler/XRef.cc at the pinned version) says this, and
-    // nothing else that starts so, whenever it rebuilds the table of a
-    // document that is already open.
-    if (errors.Find({"xref num "}) != nullptr) inventory.rebuilt_xref = true;
     errors.Take(static_cast<uint32_t>(i), pdfv1::PDF_FAMILY_PAGE_INVENTORY,
-                &inventory.warnings);
+                warnings);
     if (i >= span.begin && i < span.end) loaded->push_back(std::move(page));
   }
-  return inventory;
+  return pages;
 }
 
-std::vector<std::unique_ptr<poppler::page>> LoadKnownPages(
+std::vector<std::unique_ptr<poppler::page>> LoadPages(
     const poppler::document& document, PageSpan span,
-    PopplerErrorScope& errors) {
+    PopplerErrorScope& errors, std::vector<pdfv1::ParseWarning>* warnings) {
   std::vector<std::unique_ptr<poppler::page>> loaded;
   for (int i = span.begin; i < span.end; ++i) {
     loaded.push_back(LoadPage(document, i));
+    errors.Take(static_cast<uint32_t>(i), pdfv1::PDF_FAMILY_PAGE_INVENTORY,
+                warnings);
   }
-  std::vector<pdfv1::ParseWarning> known;
-  errors.Take(std::nullopt, pdfv1::PDF_FAMILY_PAGE_INVENTORY, &known);
   return loaded;
 }
 

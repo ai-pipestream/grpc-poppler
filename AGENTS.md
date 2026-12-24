@@ -81,8 +81,11 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
   inventory is cached under the verified hash. An answer must be the same
   either way (`test/page_inventory_test.cpp` compares them for every
   fixture), so what the cache drops from `ParseTo` may not be something a
-  later read depends on: an inventory whose reading made poppler rebuild the
-  cross-reference table is not kept. The font table follows the page range.
+  later read depends on. It is kept only when poppler loaded every page
+  without a word and the cross-reference table is settled (`XrefFacts` in
+  `src/poppler_load.h`): poppler rebuilds an open document's table, or reads
+  older sections of it, on demand and mostly in silence. The font table
+  follows the page range.
 - `ParseStream` (bidi) lives in `src/parse_stream_session.*`: the session
   assembles the chunked upload once and serves the open, `ParsePages` and
   `RenderPages` through the same `ParseTo`/`RenderTo` bodies as `Parse` and
