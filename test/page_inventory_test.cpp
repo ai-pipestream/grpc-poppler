@@ -603,6 +603,9 @@ void CheckSameAnswers(Running& running, const std::string& name,
       {pdfv1::PDF_FAMILY_OUTLINE},
       {pdfv1::PDF_FAMILY_ATTACHMENTS},
       {pdfv1::PDF_FAMILY_ENCRYPTION_INFO}};
+  pdfv1::ParseRequest whole = Request(pdf, std::nullopt);
+  if (!password.empty()) whole.mutable_document()->set_password(password);
+  const std::string all_pages = Parse(running, whole).Printed();
   for (const std::vector<pdfv1::PdfFamily>& families : wanted) {
     for (const Range& range : std::vector<Range>{
              std::nullopt, std::pair{0u, 1u}, std::pair{1u, 2u},
@@ -620,6 +623,8 @@ void CheckSameAnswers(Running& running, const std::string& name,
         Running first;
         Check(Parse(first, ByHash(request, true)).Printed() == fresh,
               where + " is answered differently by hash");
+        Check(Parse(first, ByHash(whole, false)).Printed() == all_pages,
+              where + " changes what the whole document answers after it");
         first.server->Shutdown();
       }
       Parse(running, ByHash(request, true));
@@ -955,7 +960,11 @@ int main(int argc, char** argv) {
   CheckUnsettled(running, "a stray annotation", StrayAnnotation(), "Page2 ");
   CheckSameAnswers(running, "a font glued to %%EOF", GluedFont(), "");
   CheckSameAnswers(running, "a stuck stream", StuckStream(), "");
-  CheckSameAnswers(running, "a moved entry", MovedEntry(), "");
+  CheckUnsettled(running, "a moved entry", MovedEntry(), "Page2 ");
+  Check(Parse(running,
+              Request(MovedEntry(), std::pair{0u, 1u}, kTextAndFonts))
+                .Text() == "Page0 ",
+        "a moved entry: page 0 keeps its text");
   CheckUnsettled(running, "an outline that is not there",
                  DanglingCatalog("/Outlines 40 0 R"), "Leftover ");
   CheckUnsettled(running, "an outline past the table",

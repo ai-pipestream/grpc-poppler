@@ -47,8 +47,9 @@ struct XrefFacts {
   // The table tells the same whichever objects are read first. poppler reads
   // the older sections of a table (/Prev) when it first needs an entry it has
   // not seen, and an object number the table leaves out makes it rebuild the
-  // table, both without a word. Either can change what other objects read
-  // as. False too when poppler had anything to say about an entry.
+  // table, both without a word. An entry it has moved (a table that starts at
+  // 1 with the entry of 0) gives way to an older section's. Each can change
+  // what other objects read as. False too when poppler had anything to say about an entry.
   bool settled = false;
 };
 

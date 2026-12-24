@@ -87,8 +87,10 @@ XrefFacts ReadXrefFacts(const std::string& data,
   const int size = xref->getNumObjects();
   bool settled = true;
   for (int i = 0; settled && i < size; ++i) {
-    xref->getEntry(i);
-    settled = !rebuilt && said.Find({}) == nullptr &&
+    // Without an offset poppler takes the entry for one it has not read, and
+    // replaces it by an older section's as soon as it reads that.
+    const bool replaceable = xref->getEntry(i)->offset == -1;
+    settled = !replaceable && !rebuilt && said.Find({}) == nullptr &&
               xref->getNumObjects() == size;
   }
   facts.settled = settled;

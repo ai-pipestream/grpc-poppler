@@ -128,8 +128,8 @@ when
 
 - poppler had anything to say while it loaded the pages, or
 - the cross-reference table changes as it is read: it leaves out object
-  numbers, or an update gives a `/Size` smaller than the objects it leaves in
-  place.
+  numbers, an update gives a `/Size` smaller than the objects it leaves in
+  place, or a table starts at 1 with the entry that belongs to 0.
 
 That is found out on the first call for a document. Such a document loads all
 its pages on every call, so reading it page by page stays slow.
