@@ -70,10 +70,12 @@ bool XrefRebuiltAtLoad(
 // document finds out which of the two it is (src/inventory_cache.h) from
 // documents of its own. It puts the one it has loaded every page of in
 // *document when that is the one to read. False when poppler does not open
-// the bytes again. Bytes without a hash are hashed for a part of the pages:
-// that is quicker than finding out again.
+// the bytes again. range_sha256_hex is what the caller hashed itself of bytes
+// that came without a hash, for a request with a range: that is mostly quicker
+// than finding out again. Empty when it did not, and then nothing is kept.
 bool PreparePages(
     const std::string& bytes, const std::string& sha256_hex,
+    const std::string& range_sha256_hex,
     const ai::protomolt::parse::pdf::v1::PdfDocument& request, int page_count,
     PageSpan span, PopplerErrorScope& errors, DocumentCache& documents,
     InventoryCache& inventories, std::unique_ptr<poppler::document>* document,

@@ -229,8 +229,9 @@ rebuild there is a document-level `ParseWarning` (no page, no family)
 starting `poppler rebuilt the cross-reference table` (in `Render`, a log
 line). The answer is kept beside the bytes in the document cache, so a
 document addressed by hash, a `ParseStream` upload whose open carries its
-hash included, pays for that second open once; bytes sent without a hash
-pay on every call.
+hash included, pays for that second open once. So does a page range of bytes
+sent without a hash, which the server hashes for this; other calls with such
+bytes pay every time.
 
 A set `PageRange` must have `end` greater than `begin`, the contract's one
 rule for it; anything else is `INVALID_ARGUMENT`. An `end` past the

@@ -55,6 +55,7 @@ bool XrefRebuiltAtLoad(const std::string& bytes, const std::string& sha256_hex,
 }
 
 bool PreparePages(const std::string& bytes, const std::string& sha256_hex,
+                  const std::string& range_sha256_hex,
                   const pdfv1::PdfDocument& request, int page_count,
                   PageSpan span, PopplerErrorScope& errors,
                   DocumentCache& documents, InventoryCache& inventories,
@@ -65,9 +66,11 @@ bool PreparePages(const std::string& bytes, const std::string& sha256_hex,
   const bool none = span.begin == span.end;
   const bool every = span.begin == 0 && span.end == page_count;
   const bool part = !(none || every);
-  const bool keep = inventories.enabled() && (part || !sha256_hex.empty());
+  const bool keep = inventories.enabled() &&
+                    (!sha256_hex.empty() || (part && !range_sha256_hex.empty()));
   const InventoryCache::Key key{
-      keep && sha256_hex.empty() ? Sha256Hex(bytes) : sha256_hex, bytes.size(), page_count,
+      sha256_hex.empty() ? range_sha256_hex : sha256_hex, bytes.size(),
+      page_count,
       request.has_password() ? Sha256Hex(request.password()) : ""};
   std::shared_ptr<const KnownDocument> known =
       keep ? inventories.Lookup(key) : nullptr;

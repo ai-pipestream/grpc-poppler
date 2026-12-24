@@ -578,6 +578,12 @@ grpc::Status PopplerServiceImpl::ParseTo(
   if (resolved.invalid_argument) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, resolved.detail);
   }
+  // Before the gate: hashing a large document must not hold up the others.
+  std::string range_sha256_hex;
+  if (resolved.bytes != nullptr && resolved.sha256_hex.empty() &&
+      request->has_pages() && inventories_.enabled()) {
+    range_sha256_hex = Sha256Hex(*resolved.bytes);
+  }
   PopplerGate gate;
   // What poppler reports through its error callback while this request
   // runs. Each piece of work below is followed by a Take that moves what
@@ -608,8 +614,8 @@ grpc::Status PopplerServiceImpl::ParseTo(
   // cannot load.
   std::vector<std::unique_ptr<poppler::page>> pages;
   if (loaded.status == pdfv1::LOAD_STATUS_OK &&
-      !PreparePages(*resolved.bytes, resolved.sha256_hex, request->document(),
-                    page_count,
+      !PreparePages(*resolved.bytes, resolved.sha256_hex, range_sha256_hex,
+                    request->document(), page_count,
                     want_text || want_fields || want_fonts ? span : PageSpan(),
                     engine_errors, cache_, inventories_, &loaded.doc, header,
                     &pages, &warnings)) {
