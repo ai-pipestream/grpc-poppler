@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -35,16 +36,31 @@ inline constexpr int kCoreErrorEncrypted = 4;
 // The code in words, for a load_detail.
 const char* CoreLoadErrorWords(int code);
 
-// Whether poppler had to rebuild the document's cross-reference table to
-// open it, by scanning the file (a startxref that points nowhere useful, a
-// damaged table). poppler tells of that rebuild only through the core
-// PDFDoc's xrefReconstructedCallback, not through its error callback, and
-// poppler-cpp's open takes no such callback, so this opens a core document
-// over the same bytes with the same password. Only what opening the
-// document took counts: the core document is closed before anything else
-// is read from it. What poppler reports while opening goes to the caller's
-// PopplerErrorScope.
-bool CoreXrefRebuiltAtLoad(const std::string& data,
-                           const std::optional<std::string>& password);
+// What a core document opened over the same bytes tells of the document's
+// cross-reference table that poppler-cpp keeps to itself.
+struct XrefFacts {
+  // poppler rebuilt the table to open the document, by scanning the file (a
+  // startxref that points nowhere useful, a damaged table). It tells of that
+  // only through the core PDFDoc's xrefReconstructedCallback, not through
+  // its error callback, and poppler-cpp's open takes no such callback.
+  bool rebuilt = false;
+  // The table tells the same whichever objects are read first. poppler reads
+  // the older sections of a table (/Prev) when it first needs an entry it has
+  // not seen, and an object number the table leaves out makes it rebuild the
+  // table, both without a word. An entry it has moved (a table that starts at
+  // 1 with the entry of 0) gives way to an older section's. Each can change
+  // what other objects read as. False too when poppler had anything to say about an entry.
+  bool settled = false;
+};
+
+// Tables read for `settled` in this process, for tests.
+uint64_t TableLooks();
+
+// Opens a core document over the bytes with the password, and reads every
+// entry of its table when want_settled (settled is false otherwise). What
+// poppler reports while opening goes to the caller's PopplerErrorScope.
+XrefFacts ReadXrefFacts(const std::string& data,
+                        const std::optional<std::string>& password,
+                        bool want_settled);
 
 }  // namespace grpc_poppler

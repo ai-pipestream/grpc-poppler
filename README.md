@@ -112,6 +112,40 @@ Setting either to `0` disables caching; a document larger than the byte
 ceiling is never stored. SHA-256 comes from the boringssl `crypto` target
 the gRPC build already compiles; there is no new dependency.
 
+What the pages of a document measure is remembered the same way, with what
+poppler said while it loaded them. The `Parse` header lists every page
+whatever the range, so the first `Parse` of a document loads all its pages;
+the next ones for the same hash load only the pages they ask for. This holds
+for `ParseStream` too, and for a document sent without a hash when a call asks
+for part of its pages: its bytes are hashed to know it by.
+
+poppler repairs an open document as it is read, mostly without a word, so in
+a damaged one what a page says can depend on the pages loaded before it. A
+request has one answer all the same, whatever was asked for before it: its
+pages are read from a newly opened document, always after the same first reads
+(page count, outline, attachments), in which either only they were loaded or, where the others can matter, every page was. The others can matter
+when
+
+- poppler had anything to say while it loaded the pages, or
+- the cross-reference table changes as it is read: it leaves out object
+  numbers, an update gives a `/Size` smaller than the objects it leaves in
+  place, or a table starts at 1 with the entry that belongs to 0.
+
+That is found out on the first call for a document. Such a document loads all
+its pages on every call, so reading it page by page stays slow.
+
+`0` in either knob turns the memory off. Of a document with more pages than
+the second one allows, only whether its other pages matter is remembered:
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `GRPC_POPPLER_INVENTORY_MAX_DOCUMENTS` | `1024` | most documents remembered at once |
+| `GRPC_POPPLER_INVENTORY_MAX_PAGES` | `100000` | total pages remembered; a warning counts as one |
+
+With a page range, the font table lists the fonts of the pages in the range,
+which are the ones their text can name, as grpc-pdfium does. Without a range
+it lists the fonts of the whole document.
+
 ## Load verdicts
 
 A document that does not load is answered with a typed `LoadStatus`, which
@@ -195,8 +229,9 @@ rebuild there is a document-level `ParseWarning` (no page, no family)
 starting `poppler rebuilt the cross-reference table` (in `Render`, a log
 line). The answer is kept beside the bytes in the document cache, so a
 document addressed by hash, a `ParseStream` upload whose open carries its
-hash included, pays for that second open once; bytes sent without a hash
-pay on every call.
+hash included, pays for that second open once. So does a page range of bytes
+sent without a hash, which the server hashes for this; other calls with such
+bytes pay every time.
 
 A set `PageRange` must have `end` greater than `begin`, the contract's one
 rule for it; anything else is `INVALID_ARGUMENT`. An `end` past the

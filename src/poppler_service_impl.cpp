@@ -23,6 +23,9 @@
 #include <poppler/cpp/poppler-version.h>
 
 #include "document_cache.h"
+#include "document_pages.h"
+#include "inventory_cache.h"
+#include "page_inventory.h"
 #include "poppler_attachments.h"
 #include "poppler_document_facts.h"
 #include "poppler_errors.h"
@@ -192,42 +195,6 @@ ResolvedBytes StreamBytes(const std::string* bytes,
   return out;
 }
 
-// The password a request opens its document with, for the readers that
-// open a second, core document over the same bytes.
-std::optional<std::string> DocumentPassword(
-    const pdfv1::PdfDocument& document) {
-  if (!document.has_password()) return std::nullopt;
-  return document.password();
-}
-
-// Whether poppler rebuilt the cross-reference table to open a document
-// that loaded (src/poppler_load.h). poppler says nothing of it through its
-// error callback, so a repaired document would pass for a sound one. The
-// answer is kept beside the bytes in the document cache: a document
-// addressed by hash, a ParseStream upload included, is opened a second time
-// for it once, not on every call. Bytes sent without a hash are opened
-// again on each call.
-bool XrefRebuiltAtLoad(const ResolvedBytes& resolved,
-                       const pdfv1::PdfDocument& document,
-                       DocumentCache& cache) {
-  if (!resolved.sha256_hex.empty()) {
-    if (const std::optional<bool> known = cache.XrefRebuilt(resolved.sha256_hex)) {
-      return *known;
-    }
-  }
-  const bool rebuilt =
-      CoreXrefRebuiltAtLoad(*resolved.bytes, DocumentPassword(document));
-  if (!resolved.sha256_hex.empty()) {
-    cache.RecordXrefRebuilt(resolved.sha256_hex, rebuilt);
-  }
-  return rebuilt;
-}
-
-// The document-level warning for a rebuilt cross-reference table.
-constexpr const char* kXrefRebuiltWarning =
-    "poppler rebuilt the cross-reference table by scanning the file to open "
-    "the document: startxref or the table is damaged";
-
 // Loads the document, or says why it does not load. poppler-cpp tells
 // only "not opened" from "opened but locked", so the verdict for a
 // failure comes from poppler's core error code for the same bytes
@@ -252,15 +219,7 @@ void LoadDocument(const std::string& data, const pdfv1::PdfDocument& request,
     out->detail = "no %PDF- header in the first 1024 bytes";
     return;
   }
-  std::string owner;
-  std::string user;
-  if (request.has_password()) {
-    owner = request.password();
-    user = request.password();
-  }
-  out->doc.reset(poppler::document::load_from_raw_data(data.data(),
-                                                       data.size(), owner,
-                                                       user));
+  out->doc = OpenDocument(data, request);
   // Every way poppler's SecurityHandler fails to set itself up
   // (poppler/SecurityHandler.cc at the pinned version): no handler by that
   // /Filter name, or a Standard handler dictionary it cannot use. A handler
@@ -362,11 +321,8 @@ void FillCapabilities(const LoadedDocument& loaded,
     if (!loaded.detail.empty()) caps->set_load_detail(loaded.detail);
     return;
   }
-  caps->set_page_count(static_cast<uint32_t>(loaded.doc->pages()));
-  std::unique_ptr<poppler::toc> toc(loaded.doc->create_toc());
-  const bool has_outline = toc != nullptr && toc->root() != nullptr &&
-                           !toc->root()->children().empty();
-  const bool has_attachments = loaded.doc->has_embedded_files();
+  const DocumentOverview overview = ReadOverview(*loaded.doc);
+  caps->set_page_count(static_cast<uint32_t>(overview.page_count));
   const bool encrypted = loaded.doc->is_encrypted();
   for (int f = pdfv1::PdfFamily_MIN + 1; f <= pdfv1::PdfFamily_MAX; ++f) {
     if (!pdfv1::PdfFamily_IsValid(f)) continue;
@@ -378,8 +334,10 @@ void FillCapabilities(const LoadedDocument& loaded,
       verdict->set_detail(UnsupportedDetail(family));
       continue;
     }
-    bool absent = (family == pdfv1::PDF_FAMILY_OUTLINE && !has_outline) ||
-                  (family == pdfv1::PDF_FAMILY_ATTACHMENTS && !has_attachments) ||
+    bool absent = (family == pdfv1::PDF_FAMILY_OUTLINE &&
+                   !overview.has_outline) ||
+                  (family == pdfv1::PDF_FAMILY_ATTACHMENTS &&
+                   !overview.has_attachments) ||
                   (family == pdfv1::PDF_FAMILY_ENCRYPTION_INFO && !encrypted);
     verdict->set_support(absent ? pdfv1::FAMILY_SUPPORT_ABSENT_IN_DOCUMENT
                                 : pdfv1::FAMILY_SUPPORT_SUPPORTED);
@@ -391,12 +349,6 @@ bool WantFamily(const pdfv1::ParseRequest& request, pdfv1::PdfFamily family) {
   return std::find(request.families().begin(), request.families().end(),
                    family) != request.families().end();
 }
-
-// Pages [begin, end) of a request, as engine page indexes.
-struct PageSpan {
-  int begin = 0;
-  int end = 0;
-};
 
 // The contract's PageRange is zero-based and half-open, and a set range
 // must have end greater than begin; that is its only rule. Any other uint32
@@ -419,28 +371,6 @@ PageSpan SelectPages(bool has_range, const pdfv1::PageRange& range,
   const uint64_t begin = std::min<uint64_t>(range.begin(), count);
   const uint64_t end = std::max(begin, std::min<uint64_t>(range.end(), count));
   return {static_cast<int>(begin), static_cast<int>(end)};
-}
-
-bool IsQuarterTurn(const poppler::page& page) {
-  const auto orientation = page.orientation();
-  return orientation == poppler::page::landscape ||
-         orientation == poppler::page::seascape;
-}
-
-// The page's /Rotate as the contract reports it: 0, 90, 180 or 270 degrees
-// clockwise. page::orientation() reads the /Rotate value poppler folded
-// into [0, 360); poppler draws any other value upright, so it reports 0.
-int RotationDegrees(const poppler::page& page) {
-  switch (page.orientation()) {
-    case poppler::page::landscape:
-      return 90;
-    case poppler::page::upside_down:
-      return 180;
-    case poppler::page::seascape:
-      return 270;
-    default:
-      return 0;
-  }
 }
 
 // Maps poppler-cpp's text_list() boxes into the contract's page space.
@@ -556,6 +486,18 @@ class FontInterner {
   std::map<std::string, uint32_t> ids_;
 };
 
+// The fonts poppler lists for the pages of span, each once.
+std::vector<poppler::font_info> FontsOf(const poppler::document& document,
+                                        PageSpan span) {
+  std::vector<poppler::font_info> fonts;
+  const std::unique_ptr<poppler::font_iterator> scan(
+      document.create_font_iterator(span.begin));
+  for (int i = span.begin; i < span.end; ++i) {
+    for (const poppler::font_info& info : scan->next()) fonts.push_back(info);
+  }
+  return fonts;
+}
+
 pdfv1::FontKind MapFontKind(poppler::font_info::type_enum type) {
   switch (type) {
     case poppler::font_info::type1:
@@ -636,6 +578,12 @@ grpc::Status PopplerServiceImpl::ParseTo(
   if (resolved.invalid_argument) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, resolved.detail);
   }
+  // Before the gate: hashing a large document must not hold up the others.
+  std::string range_sha256_hex;
+  if (resolved.bytes != nullptr && resolved.sha256_hex.empty() &&
+      request->has_pages() && inventories_.enabled()) {
+    range_sha256_hex = Sha256Hex(*resolved.bytes);
+  }
   PopplerGate gate;
   // What poppler reports through its error callback while this request
   // runs. Each piece of work below is followed by a Take that moves what
@@ -649,8 +597,8 @@ grpc::Status PopplerServiceImpl::ParseTo(
 
   const int page_count =
       loaded.status == pdfv1::LOAD_STATUS_OK ? loaded.doc->pages() : 0;
-  std::vector<std::unique_ptr<poppler::page>> pages(
-      static_cast<size_t>(page_count));
+  const PageSpan span =
+      SelectPages(request->has_pages(), request->pages(), page_count);
 
   pdfv1::ParseResponse header_msg;
   auto* header = header_msg.mutable_header();
@@ -658,50 +606,21 @@ grpc::Status PopplerServiceImpl::ParseTo(
   // What loading the document said (a rebuilt xref table, a damaged page
   // tree) is about the document as a whole: no page, no family.
   engine_errors.Take(std::nullopt, std::nullopt, &warnings);
-  if (loaded.status == pdfv1::LOAD_STATUS_OK) {
-    if (XrefRebuiltAtLoad(resolved, request->document(), cache_)) {
-      warnings.emplace_back().set_message(kXrefRebuiltWarning);
-    }
-    // A core open that found out says again what the load said.
-    engine_errors.TakeAfterReopen(std::nullopt, std::nullopt, &warnings);
-  }
-  // Pages the document counts but poppler cannot load (a page tree that
-  // holds fewer pages than its /Count): left out of the inventory, and
-  // each named by a warning in the trailer.
-  for (int i = 0; i < page_count; ++i) {
-    pages[static_cast<size_t>(i)].reset(loaded.doc->create_page(i));
-    poppler::page* page = pages[static_cast<size_t>(i)].get();
-    if (page == nullptr) {
-      pdfv1::ParseWarning& warning = warnings.emplace_back();
-      warning.set_page_index(static_cast<uint32_t>(i));
-      warning.set_family(pdfv1::PDF_FAMILY_PAGE_INVENTORY);
-      warning.set_message("poppler could not load page " + std::to_string(i) +
-                          "; it is left out of the inventory and the page "
-                          "chunks");
-    }
-    engine_errors.Take(static_cast<uint32_t>(i),
-                       pdfv1::PDF_FAMILY_PAGE_INVENTORY, &warnings);
-    if (page == nullptr) continue;
-    auto* info = header->add_pages();
-    info->set_page_index(static_cast<uint32_t>(i));
-    const bool quarter_turn = IsQuarterTurn(*page);
-    const auto rect = page->page_rect();
-    info->set_width_pts(quarter_turn ? rect.height() : rect.width());
-    info->set_height_pts(quarter_turn ? rect.width() : rect.height());
-    info->set_rotation_degrees(RotationDegrees(*page));
-    auto* media = info->mutable_media_box();
-    const auto media_rect = page->page_rect(poppler::media_box);
-    media->set_x0(media_rect.left());
-    media->set_y0(media_rect.top());
-    media->set_x1(media_rect.right());
-    media->set_y1(media_rect.bottom());
-    auto* crop = info->mutable_crop_box();
-    const auto crop_rect = page->page_rect(poppler::crop_box);
-    crop->set_x0(crop_rect.left());
-    crop->set_y0(crop_rect.top());
-    crop->set_x1(crop_rect.right());
-    crop->set_y1(crop_rect.bottom());
-    info->set_page_space(pdfv1::PAGE_SPACE_CROP_BOX);
+  const bool want_text = WantFamily(*request, pdfv1::PDF_FAMILY_TEXT_CELLS);
+  const bool want_fields = WantFamily(*request, pdfv1::PDF_FAMILY_FORM_FIELDS);
+  const bool want_fonts = WantFamily(*request, pdfv1::PDF_FAMILY_FONTS);
+  // The pages the families below read, none when the request asks for
+  // families that read none; index 0 is span.begin, null for a page poppler
+  // cannot load.
+  std::vector<std::unique_ptr<poppler::page>> pages;
+  if (loaded.status == pdfv1::LOAD_STATUS_OK &&
+      !PreparePages(*resolved.bytes, resolved.sha256_hex, range_sha256_hex,
+                    request->document(), page_count,
+                    want_text || want_fields || want_fonts ? span : PageSpan(),
+                    engine_errors, cache_, inventories_, &loaded.doc, header,
+                    &pages, &warnings)) {
+    return grpc::Status(grpc::StatusCode::INTERNAL,
+                        "poppler opened the document once and not again");
   }
   if (!WriteUngated(gate, writer, header_msg) ||
       loaded.status != pdfv1::LOAD_STATUS_OK) {
@@ -959,14 +878,16 @@ grpc::Status PopplerServiceImpl::ParseTo(
     }
   }
 
-  // Font table from the document surface.
+  // Font table from the document surface: every font of the document, or of
+  // the requested pages alone when the request has a range. The scan reads
+  // the resources of every page it covers, so a client that parses page by
+  // page would otherwise pay for the whole document on every call.
   FontInterner fonts;
-  const bool want_fonts = WantFamily(*request, pdfv1::PDF_FAMILY_FONTS);
   if (client_ok && want_fonts) {
     pdfv1::ParseResponse msg;
     auto* chunk = msg.mutable_fonts();
     uint64_t unnamed = 0;
-    for (const poppler::font_info& info : loaded.doc->fonts()) {
+    for (const poppler::font_info& info : FontsOf(*loaded.doc, span)) {
       // Font ids are keyed by name, so a font without one has no entry.
       if (info.name().empty()) {
         ++unnamed;
@@ -998,11 +919,7 @@ grpc::Status PopplerServiceImpl::ParseTo(
     }
   }
 
-  const auto [begin, end] =
-      SelectPages(request->has_pages(), request->pages(), page_count);
-
-  const bool want_text = WantFamily(*request, pdfv1::PDF_FAMILY_TEXT_CELLS);
-  const bool want_fields = WantFamily(*request, pdfv1::PDF_FAMILY_FORM_FIELDS);
+  const auto [begin, end] = span;
   // Form widgets come from poppler's core API (src/poppler_forms.h); the
   // cpp wrapper has no forms surface.
   std::map<int, std::vector<pdfv1::FormField>> form_fields;
@@ -1032,7 +949,7 @@ grpc::Status PopplerServiceImpl::ParseTo(
   const bool want_pages = want_text || want_fields;
   for (int i = begin; client_ok && want_pages && i < end; ++i) {
     if (context->IsCancelled()) return grpc::Status::CANCELLED;
-    poppler::page* page = pages[static_cast<size_t>(i)].get();
+    poppler::page* page = pages[static_cast<size_t>(i - begin)].get();
     if (page == nullptr) continue;
     pdfv1::ParseResponse page_msg;
     auto* chunk = page_msg.mutable_page();
@@ -1229,7 +1146,8 @@ grpc::Status PopplerServiceImpl::RenderTo(
   {
     std::vector<pdfv1::ParseWarning> load_said;
     engine_errors.Take(std::nullopt, std::nullopt, &load_said);
-    if (XrefRebuiltAtLoad(resolved, request->document(), cache_)) {
+    if (XrefRebuiltAtLoad(*resolved.bytes, resolved.sha256_hex,
+                          request->document(), cache_)) {
       load_said.emplace_back().set_message(kXrefRebuiltWarning);
     }
     engine_errors.TakeAfterReopen(std::nullopt, std::nullopt, &load_said);
