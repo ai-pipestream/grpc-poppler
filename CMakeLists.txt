@@ -155,10 +155,11 @@ pkg_check_modules(POPPLER_CORE REQUIRED IMPORTED_TARGET poppler)
 # The service binary. SHA-256 for the content-addressed cache comes from the
 # boringssl crypto target gRPC already builds (no new dependency).
 # ---------------------------------------------------------------------------
-add_executable(grpc_poppler
-  src/main.cpp
+# Everything but main(), which each test builds in as well.
+set(GRPC_POPPLER_SOURCES
   src/parse_stream_session.cpp
   src/poppler_service_impl.cpp
+  src/page_inventory.cpp
   src/poppler_forms.cpp
   src/poppler_attachments.cpp
   src/poppler_errors.cpp
@@ -168,6 +169,9 @@ add_executable(grpc_poppler
   src/utf8.cpp
   src/document_cache.cpp
   src/sha256.cpp)
+add_executable(grpc_poppler
+  src/main.cpp
+  ${GRPC_POPPLER_SOURCES})
 target_include_directories(grpc_poppler PRIVATE src)
 target_link_libraries(grpc_poppler PRIVATE pdf_backend_proto PkgConfig::POPPLER_CPP PkgConfig::POPPLER_CORE crypto grpc_poppler_flags)
 
@@ -177,17 +181,7 @@ target_link_libraries(grpc_poppler PRIVATE pdf_backend_proto PkgConfig::POPPLER_
 enable_testing()
 add_executable(poppler_contract_test
   test/contract_roundtrip_test.cpp
-  src/parse_stream_session.cpp
-  src/poppler_service_impl.cpp
-  src/poppler_forms.cpp
-  src/poppler_attachments.cpp
-  src/poppler_errors.cpp
-  src/poppler_document_facts.cpp
-  src/poppler_load.cpp
-  src/poppler_render.cpp
-  src/utf8.cpp
-  src/document_cache.cpp
-  src/sha256.cpp)
+  ${GRPC_POPPLER_SOURCES})
 target_include_directories(poppler_contract_test PRIVATE src)
 target_link_libraries(poppler_contract_test PRIVATE pdf_backend_proto PkgConfig::POPPLER_CPP PkgConfig::POPPLER_CORE crypto grpc_poppler_flags)
 add_test(NAME poppler_contract COMMAND poppler_contract_test
@@ -195,18 +189,16 @@ add_test(NAME poppler_contract COMMAND poppler_contract_test
 
 add_executable(poppler_header_format_test
   test/header_and_format_test.cpp
-  src/parse_stream_session.cpp
-  src/poppler_service_impl.cpp
-  src/poppler_forms.cpp
-  src/poppler_attachments.cpp
-  src/poppler_errors.cpp
-  src/poppler_document_facts.cpp
-  src/poppler_load.cpp
-  src/poppler_render.cpp
-  src/utf8.cpp
-  src/document_cache.cpp
-  src/sha256.cpp)
+  ${GRPC_POPPLER_SOURCES})
 target_include_directories(poppler_header_format_test PRIVATE src)
 target_link_libraries(poppler_header_format_test PRIVATE pdf_backend_proto PkgConfig::POPPLER_CPP PkgConfig::POPPLER_CORE crypto grpc_poppler_flags)
 add_test(NAME poppler_header_format COMMAND poppler_header_format_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")
+
+add_executable(poppler_page_inventory_test
+  test/page_inventory_test.cpp
+  ${GRPC_POPPLER_SOURCES})
+target_include_directories(poppler_page_inventory_test PRIVATE src)
+target_link_libraries(poppler_page_inventory_test PRIVATE pdf_backend_proto PkgConfig::POPPLER_CPP PkgConfig::POPPLER_CORE crypto grpc_poppler_flags)
+add_test(NAME poppler_page_inventory COMMAND poppler_page_inventory_test
   "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")

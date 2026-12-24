@@ -8,6 +8,7 @@
 
 #include "ai/protomolt/parse/pdf/v1/pdf_backend_service.grpc.pb.h"
 #include "document_cache.h"
+#include "inventory_cache.h"
 #include "parse_stream_session.h"
 
 namespace grpc_poppler {
@@ -45,12 +46,19 @@ class PopplerServiceImpl final
     : public ai::protomolt::parse::pdf::v1::PdfBackendService::Service {
  public:
   // Cache limits from GRPC_POPPLER_CACHE_MAX_DOCUMENTS /
-  // GRPC_POPPLER_CACHE_MAX_BYTES.
-  PopplerServiceImpl() : cache_(DocumentCache::LimitsFromEnv()) {}
+  // GRPC_POPPLER_CACHE_MAX_BYTES, and for the page inventories from
+  // GRPC_POPPLER_INVENTORY_MAX_DOCUMENTS / GRPC_POPPLER_INVENTORY_MAX_ENTRIES.
+  PopplerServiceImpl()
+      : cache_(DocumentCache::LimitsFromEnv()),
+        inventories_(InventoryCache::LimitsFromEnv()) {}
   // Explicit cache limits and resource bounds, for tests.
   explicit PopplerServiceImpl(DocumentCache::Limits cache_limits,
-                              ResourceLimits limits = ResourceLimits())
-      : cache_(cache_limits), limits_(limits) {}
+                              ResourceLimits limits = ResourceLimits(),
+                              InventoryCache::Limits inventory_limits =
+                                  InventoryCache::Limits())
+      : cache_(cache_limits),
+        inventories_(inventory_limits),
+        limits_(limits) {}
 
   grpc::Status Probe(
       grpc::ServerContext* context,
@@ -100,6 +108,7 @@ class PopplerServiceImpl final
       MessageSink<ai::protomolt::parse::pdf::v1::RenderResponse>* writer);
 
   DocumentCache cache_;
+  InventoryCache inventories_;
   const ResourceLimits limits_;
 };
 

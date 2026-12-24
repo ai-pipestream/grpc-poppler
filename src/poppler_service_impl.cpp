@@ -23,6 +23,8 @@
 #include <poppler/cpp/poppler-version.h>
 
 #include "document_cache.h"
+#include "inventory_cache.h"
+#include "page_inventory.h"
 #include "poppler_attachments.h"
 #include "poppler_document_facts.h"
 #include "poppler_errors.h"
@@ -392,12 +394,6 @@ bool WantFamily(const pdfv1::ParseRequest& request, pdfv1::PdfFamily family) {
                    family) != request.families().end();
 }
 
-// Pages [begin, end) of a request, as engine page indexes.
-struct PageSpan {
-  int begin = 0;
-  int end = 0;
-};
-
 // The contract's PageRange is zero-based and half-open, and a set range
 // must have end greater than begin; that is its only rule. Any other uint32
 // range is valid, and SelectPages clamps it to the document.
@@ -419,28 +415,6 @@ PageSpan SelectPages(bool has_range, const pdfv1::PageRange& range,
   const uint64_t begin = std::min<uint64_t>(range.begin(), count);
   const uint64_t end = std::max(begin, std::min<uint64_t>(range.end(), count));
   return {static_cast<int>(begin), static_cast<int>(end)};
-}
-
-bool IsQuarterTurn(const poppler::page& page) {
-  const auto orientation = page.orientation();
-  return orientation == poppler::page::landscape ||
-         orientation == poppler::page::seascape;
-}
-
-// The page's /Rotate as the contract reports it: 0, 90, 180 or 270 degrees
-// clockwise. page::orientation() reads the /Rotate value poppler folded
-// into [0, 360); poppler draws any other value upright, so it reports 0.
-int RotationDegrees(const poppler::page& page) {
-  switch (page.orientation()) {
-    case poppler::page::landscape:
-      return 90;
-    case poppler::page::upside_down:
-      return 180;
-    case poppler::page::seascape:
-      return 270;
-    default:
-      return 0;
-  }
 }
 
 // Maps poppler-cpp's text_list() boxes into the contract's page space.
@@ -556,6 +530,40 @@ class FontInterner {
   std::map<std::string, uint32_t> ids_;
 };
 
+// The fonts poppler lists for the pages of span, each once.
+std::vector<poppler::font_info> FontsOf(const poppler::document& document,
+                                        PageSpan span) {
+  std::vector<poppler::font_info> fonts;
+  const std::unique_ptr<poppler::font_iterator> scan(
+      document.create_font_iterator(span.begin));
+  for (int i = span.begin; i < span.end; ++i) {
+    for (const poppler::font_info& info : scan->next()) fonts.push_back(info);
+  }
+  return fonts;
+}
+
+// The document's page inventory and, in pages, the pages of span. Read from
+// the document the first time and from the cache afterwards, when only the
+// pages of span are loaded. A document sent without a hash has no key and
+// is read every time.
+std::shared_ptr<const PageInventory> InventoryOf(
+    const ResolvedBytes& resolved, const poppler::document& document,
+    PageSpan span, PopplerErrorScope& errors, InventoryCache& cache,
+    std::vector<std::unique_ptr<poppler::page>>* pages) {
+  const InventoryCache::Key key{resolved.sha256_hex, resolved.bytes->size(),
+                                document.pages()};
+  if (!key.sha256_hex.empty()) {
+    if (std::shared_ptr<const PageInventory> known = cache.Lookup(key)) {
+      *pages = LoadKnownPages(document, span, errors);
+      return known;
+    }
+  }
+  auto read = std::make_shared<const PageInventory>(
+      ReadPageInventory(document, span, errors, pages));
+  if (!key.sha256_hex.empty() && !read->rebuilt_xref) cache.Insert(key, read);
+  return read;
+}
+
 pdfv1::FontKind MapFontKind(poppler::font_info::type_enum type) {
   switch (type) {
     case poppler::font_info::type1:
@@ -649,8 +657,8 @@ grpc::Status PopplerServiceImpl::ParseTo(
 
   const int page_count =
       loaded.status == pdfv1::LOAD_STATUS_OK ? loaded.doc->pages() : 0;
-  std::vector<std::unique_ptr<poppler::page>> pages(
-      static_cast<size_t>(page_count));
+  const PageSpan span =
+      SelectPages(request->has_pages(), request->pages(), page_count);
 
   pdfv1::ParseResponse header_msg;
   auto* header = header_msg.mutable_header();
@@ -665,43 +673,21 @@ grpc::Status PopplerServiceImpl::ParseTo(
     // A core open that found out says again what the load said.
     engine_errors.TakeAfterReopen(std::nullopt, std::nullopt, &warnings);
   }
-  // Pages the document counts but poppler cannot load (a page tree that
-  // holds fewer pages than its /Count): left out of the inventory, and
-  // each named by a warning in the trailer.
-  for (int i = 0; i < page_count; ++i) {
-    pages[static_cast<size_t>(i)].reset(loaded.doc->create_page(i));
-    poppler::page* page = pages[static_cast<size_t>(i)].get();
-    if (page == nullptr) {
-      pdfv1::ParseWarning& warning = warnings.emplace_back();
-      warning.set_page_index(static_cast<uint32_t>(i));
-      warning.set_family(pdfv1::PDF_FAMILY_PAGE_INVENTORY);
-      warning.set_message("poppler could not load page " + std::to_string(i) +
-                          "; it is left out of the inventory and the page "
-                          "chunks");
-    }
-    engine_errors.Take(static_cast<uint32_t>(i),
-                       pdfv1::PDF_FAMILY_PAGE_INVENTORY, &warnings);
-    if (page == nullptr) continue;
-    auto* info = header->add_pages();
-    info->set_page_index(static_cast<uint32_t>(i));
-    const bool quarter_turn = IsQuarterTurn(*page);
-    const auto rect = page->page_rect();
-    info->set_width_pts(quarter_turn ? rect.height() : rect.width());
-    info->set_height_pts(quarter_turn ? rect.width() : rect.height());
-    info->set_rotation_degrees(RotationDegrees(*page));
-    auto* media = info->mutable_media_box();
-    const auto media_rect = page->page_rect(poppler::media_box);
-    media->set_x0(media_rect.left());
-    media->set_y0(media_rect.top());
-    media->set_x1(media_rect.right());
-    media->set_y1(media_rect.bottom());
-    auto* crop = info->mutable_crop_box();
-    const auto crop_rect = page->page_rect(poppler::crop_box);
-    crop->set_x0(crop_rect.left());
-    crop->set_y0(crop_rect.top());
-    crop->set_x1(crop_rect.right());
-    crop->set_y1(crop_rect.bottom());
-    info->set_page_space(pdfv1::PAGE_SPACE_CROP_BOX);
+  const bool want_text = WantFamily(*request, pdfv1::PDF_FAMILY_TEXT_CELLS);
+  const bool want_fields = WantFamily(*request, pdfv1::PDF_FAMILY_FORM_FIELDS);
+  const bool want_fonts = WantFamily(*request, pdfv1::PDF_FAMILY_FONTS);
+  // The pages the families below read, none when the request asks for
+  // families that read none; index 0 is span.begin, null for a page poppler
+  // cannot load.
+  std::vector<std::unique_ptr<poppler::page>> pages;
+  if (loaded.status == pdfv1::LOAD_STATUS_OK) {
+    const std::shared_ptr<const PageInventory> inventory =
+        InventoryOf(resolved, *loaded.doc,
+                    want_text || want_fields || want_fonts ? span : PageSpan(),
+                    engine_errors, inventories_, &pages);
+    *header->mutable_pages() = inventory->pages;
+    warnings.insert(warnings.end(), inventory->warnings.begin(),
+                    inventory->warnings.end());
   }
   if (!WriteUngated(gate, writer, header_msg) ||
       loaded.status != pdfv1::LOAD_STATUS_OK) {
@@ -959,14 +945,16 @@ grpc::Status PopplerServiceImpl::ParseTo(
     }
   }
 
-  // Font table from the document surface.
+  // Font table from the document surface: every font of the document, or of
+  // the requested pages alone when the request has a range. The scan reads
+  // the resources of every page it covers, so a client that parses page by
+  // page would otherwise pay for the whole document on every call.
   FontInterner fonts;
-  const bool want_fonts = WantFamily(*request, pdfv1::PDF_FAMILY_FONTS);
   if (client_ok && want_fonts) {
     pdfv1::ParseResponse msg;
     auto* chunk = msg.mutable_fonts();
     uint64_t unnamed = 0;
-    for (const poppler::font_info& info : loaded.doc->fonts()) {
+    for (const poppler::font_info& info : FontsOf(*loaded.doc, span)) {
       // Font ids are keyed by name, so a font without one has no entry.
       if (info.name().empty()) {
         ++unnamed;
@@ -998,11 +986,7 @@ grpc::Status PopplerServiceImpl::ParseTo(
     }
   }
 
-  const auto [begin, end] =
-      SelectPages(request->has_pages(), request->pages(), page_count);
-
-  const bool want_text = WantFamily(*request, pdfv1::PDF_FAMILY_TEXT_CELLS);
-  const bool want_fields = WantFamily(*request, pdfv1::PDF_FAMILY_FORM_FIELDS);
+  const auto [begin, end] = span;
   // Form widgets come from poppler's core API (src/poppler_forms.h); the
   // cpp wrapper has no forms surface.
   std::map<int, std::vector<pdfv1::FormField>> form_fields;
@@ -1032,7 +1016,7 @@ grpc::Status PopplerServiceImpl::ParseTo(
   const bool want_pages = want_text || want_fields;
   for (int i = begin; client_ok && want_pages && i < end; ++i) {
     if (context->IsCancelled()) return grpc::Status::CANCELLED;
-    poppler::page* page = pages[static_cast<size_t>(i)].get();
+    poppler::page* page = pages[static_cast<size_t>(i - begin)].get();
     if (page == nullptr) continue;
     pdfv1::ParseResponse page_msg;
     auto* chunk = page_msg.mutable_page();

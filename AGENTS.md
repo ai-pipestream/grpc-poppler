@@ -75,6 +75,14 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
   and `GRPC_POPPLER_CACHE_MAX_BYTES` (default 2 GiB). SHA-256 is boringssl's
   `SHA256` (`src/sha256.cpp`), linked from the `crypto` target gRPC already
   builds; do not add another crypto dependency.
+- **The page inventory is read once per document**
+  (`src/page_inventory.*`, `src/inventory_cache.h`): `ParseTo` loads every
+  page for the header the first time and only the requested pages once the
+  inventory is cached under the verified hash. An answer must be the same
+  either way (`test/page_inventory_test.cpp` compares them for every
+  fixture), so what the cache drops from `ParseTo` may not be something a
+  later read depends on: an inventory whose reading made poppler rebuild the
+  cross-reference table is not kept. The font table follows the page range.
 - `ParseStream` (bidi) lives in `src/parse_stream_session.*`: the session
   assembles the chunked upload once and serves the open, `ParsePages` and
   `RenderPages` through the same `ParseTo`/`RenderTo` bodies as `Parse` and
